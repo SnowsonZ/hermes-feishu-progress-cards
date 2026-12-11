@@ -3,7 +3,7 @@
 import dataclasses
 import logging
 
-from .cards import DEFAULT_DISPLAY_NAME, line_text
+from .src.cards import DEFAULT_DISPLAY_NAME, line_text
 
 logger = logging.getLogger(__name__)
 HOOKS = ("on_interim_message", "on_tool_start", "post_tool_call")
@@ -29,7 +29,7 @@ def register(ctx):
     if entry is None or entry.plugin_name != "feishu":
         logger.warning("Scribe cards skipped: official Feishu adapter was not registered first")
         return
-    from .adapter import build_adapter
+    from .src.adapter import build_adapter
 
     name = ctx.get_config("display_name", DEFAULT_DISPLAY_NAME)
     display_name = (line_text(name, 40) if isinstance(name, str) else "") or DEFAULT_DISPLAY_NAME

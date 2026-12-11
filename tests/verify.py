@@ -249,8 +249,10 @@ def main():
     plugin = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="scribe-feishu-cards-") as folder:
         home = Path(folder)
-        shutil.copytree(official_plugin, home / "plugins" / "feishu", ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copytree(plugin, home / "plugins" / plugin.name, ignore=shutil.ignore_patterns("__pycache__"))
+        installed = home / "plugins" / "scribe-feishu-cards"
+        ignore = shutil.ignore_patterns(".git", ".pytest_cache", "__pycache__")
+        shutil.copytree(official_plugin, home / "plugins" / "feishu", ignore=ignore)
+        shutil.copytree(plugin, installed, ignore=ignore)
         (home / "config.yaml").write_text(
             "plugins:\n  enabled: [feishu, scribe-feishu-cards]\n  entries:\n"
             "    scribe-feishu-cards:\n      settings:\n"
@@ -260,7 +262,7 @@ def main():
         from hermes_cli.plugin_validate import validate_plugin_dir
 
         # The catalog probe uses another empty home, so the official adapter is absent there.
-        report = validate_plugin_dir(home / "plugins" / plugin.name)
+        report = validate_plugin_dir(installed)
         assert report.ok, report.failures
         assert not any("but register() did not register" in warning for warning in report.warnings), report.warnings
         print("PASS: clean catalog probe validates the declared hooks without the official adapter")
