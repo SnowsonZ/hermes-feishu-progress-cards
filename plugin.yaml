@@ -1,0 +1,17 @@
+name: scribe-feishu-cards
+label: Scribe Feishu Cards
+version: 0.1.15
+requires_hermes: ">=1.0.0"
+description: Render one updating progress card and one final result card in Feishu or Lark direct messages.
+python_dependencies:
+  - "lark-oapi>=1.7.5,<2"
+provides_hooks:
+  - on_interim_message
+  - on_tool_start
+  - post_tool_call
+config_schema:
+  display_name:
+    type: str
+    default: Scribe
+    label: Card title
+    description: Name shown on progress and result cards, up to 40 characters.

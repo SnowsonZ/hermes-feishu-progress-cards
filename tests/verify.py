@@ -1,0 +1,271 @@
+"""Offline compatibility gate against an installed Hermes and official Feishu plugin."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace
+
+FIXTURE_TITLE = "Example Agent"
+
+
+async def exercise():
+    from agent.inline_tool_executors import emit_on_tool_start
+    from agent.plugin_stream_hooks import shutdown_plugin_stream_hook_dispatcher
+    from agent.stream_delivery import StreamDeliveryMixin
+    from gateway.config import PlatformConfig
+    from gateway.platform_registry import platform_registry
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from hermes_cli.plugins import discover_plugins, invoke_hook
+    from tools.registry import registry
+
+    discover_plugins()
+    entry = platform_registry.get("feishu")
+    assert entry.plugin_name == "scribe-feishu-cards", entry
+    assert registry.get_entry("feishu_doc_read") is not None
+    adapter = entry.adapter_factory(PlatformConfig(enabled=True))
+    transport = []
+    reject_cardkit = False
+    result_failure = None
+
+    def reply(**fields):
+        return SimpleNamespace(code=0, success=lambda: True, data=SimpleNamespace(**fields))
+
+    def create(request):
+        transport.append(("create_entity", json.loads(request.request_body.data)))
+        return SimpleNamespace(code=403, success=lambda: False) if reject_cardkit else reply(card_id="entity-1")
+
+    def batch_update(request):
+        body = request.request_body
+        transport.append(("update_entity", request.paths["card_id"], body.sequence, json.loads(body.actions)))
+        return reply()
+
+    def update(request):
+        body = request.request_body
+        transport.append(("replace_entity", request.paths["card_id"], body.sequence, json.loads(body.card.data)))
+        return reply()
+
+    adapter._client = SimpleNamespace(cardkit=SimpleNamespace(
+        v1=SimpleNamespace(card=SimpleNamespace(create=create, batch_update=batch_update, update=update))))
+    adapter._reactions_enabled = lambda: False
+
+    async def call(fn, *args):
+        return fn(*args)
+
+    async def send_raw(**kwargs):
+        payload = json.loads(kwargs["payload"])
+        if payload.get("header", {}).get("template") == "green" and result_failure:
+            transport.append(("failed_result_attempt", result_failure))
+            if result_failure == "timeout":
+                raise TimeoutError("mock result receipt timeout")
+            return SimpleNamespace(code=400, success=lambda: False)
+        transport.append(("send_message", kwargs["msg_type"], payload,
+                          kwargs["reply_to"], kwargs["metadata"]))
+        if kwargs["msg_type"] != "interactive" and result_failure == "all_rejected":
+            return SimpleNamespace(code=403, success=lambda: False)
+        return reply(message_id=f"message-{len(transport)}")
+
+    async def no_op(*args, **kwargs):
+        return None
+
+    adapter._run_blocking = call
+    adapter._send_raw_message = send_raw
+    adapter.send_typing = adapter.stop_typing = adapter._record_delivery_obligation = no_op
+
+    class FixtureAgent(StreamDeliveryMixin):
+        model = "fixture"
+        platform = "feishu"
+        provider = "zai"
+        session_id = "fixture-session"
+        _current_turn_id = "fixture-turn"
+        _current_api_request_id = "fixture-turn:api:1"
+        _api_call_count = 1
+        interim_assistant_callback = None
+
+        @staticmethod
+        def _strip_think_blocks(text):
+            return text
+
+    async def produces_reply(event):
+        tokens = set_session_vars(
+            platform="feishu", chat_id=event.source.chat_id, message_id=event.message_id,
+            chat_type="dm", profile="scribe",
+        )
+        try:
+            # The prose hook has its own worker and may arrive after the matching tool start.
+            examples = {
+                "web_search": {"query": "Feishu CardKit"},
+                "search_files": {"pattern": "README.md", "path": "workspace/docs"},
+                "browser_exec": {"code": 'page = "https://member:fixture-password@example.com/start?mid=1&token=fixture-token#private"\nnew_tab(page)'},
+                "terminal": {"command": "printf head\nprintf omit-middle\nwc -l result.md"},
+                "skill_view": {"name": "article-archival"},
+                "read_file": {"path": "workspace/article.md"},
+            }
+            for tool, arguments in examples.items():
+                emit_on_tool_start(FixtureAgent(), function_name=tool, function_args=arguments,
+                                   effective_task_id="fixture", tool_call_id=tool)
+                if tool == "terminal":
+                    await asyncio.sleep(0.95)
+            emit_on_tool_start(FixtureAgent(), function_name="write_file",
+                               function_args={"path": str(Path.home() / "demo/归档.md"), "content": "fixture-file-body"},
+                               effective_task_id="fixture", tool_call_id="write-1")
+            FixtureAgent()._emit_interim_assistant_message({"content": "开始处理"})
+            FixtureAgent()._emit_interim_assistant_message({"content": "先定位文章"})
+            await asyncio.sleep(1.0)
+            invoke_hook("post_tool_call", tool_name="browser_exec", tool_call_id="browser_exec", status="completed",
+                        result={"output": "fixture-stdout\n{'url': 'https://example.com/final?page=7&session=fixture-session', 'title': '示例'}"})
+            invoke_hook("post_tool_call", tool_name="terminal", tool_call_id="terminal", status="completed")
+            invoke_hook("post_tool_call", tool_name="write_file", tool_call_id="write-1", status="completed")
+            await asyncio.sleep(0.2)
+        finally:
+            clear_session_vars(tokens)
+        return "已经归档。"
+
+    adapter.set_message_handler(produces_reply)
+    source = adapter.build_source(chat_id="smoke-dm", chat_type="dm", user_id="offline-user")
+    await adapter._process_message_in_task(
+        MessageEvent(text="归档这篇文章", source=source, message_id="incoming-1"), "smoke-session")
+
+    sends = [item for item in transport if item[0] == "send_message"]
+    assert len(sends) == 2 and all(item[1] == "interactive" for item in sends), transport
+    assert all(item[3] is None and "reply_to_message_id" not in item[4] for item in sends)
+    assert sends[0][2] == {"type": "card", "data": {"card_id": "entity-1"}}
+    assert sends[1][2]["body"]["elements"][0]["content"] == "已经归档。"
+    result_header = sends[1][2]["header"]
+    assert result_header["title"]["content"] == FIXTURE_TITLE and result_header["template"] == "green"
+    assert result_header["text_tag_list"] == [
+        {"tag": "text_tag", "text": {"tag": "plain_text", "content": "已完成"}, "color": "green"}
+    ]
+    card = transport[0][1]
+    details, = card["body"]["elements"]
+    header = card["header"]
+    assert header == {"title": {"tag": "plain_text", "content": FIXTURE_TITLE}, "template": "wathet",
+                      "text_tag_list": [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "执行中"}, "color": "wathet"}]}
+    assert card["config"]["summary"]["content"] == f"{FIXTURE_TITLE} · 执行中"
+    assert sends[1][2]["config"]["summary"]["content"] == f"{FIXTURE_TITLE} · 已经归档。"
+    detail_elements = details["columns"][0]["elements"]
+    assert [item["element_id"] for item in detail_elements] == ["elapsed", "latest", "history_panel"]
+    elapsed = detail_elements[0]
+    assert elapsed["text_size"] == "notation" and elapsed["content"].split()[0].isdigit() and elapsed["content"].endswith("秒")
+    assert elapsed["icon"] == {"tag": "standard_icon", "token": "time_outlined", "color": "grey"}
+    panels = [item for item in detail_elements if item["tag"] == "collapsible_panel"]
+    assert len(panels) == 1 and panels[0]["expanded"] is False
+    assert panels[0]["border"] == {"color": "grey", "corner_radius": "8px"}
+    assert panels[0]["header"]["icon"]["token"] == "down-small-ccm_outlined"
+    assert panels[0]["header"]["title"]["content"] == "0 步"
+    assert [item["element_id"] for item in panels[0]["elements"]] == ["history"]
+    updates = [item for item in transport if item[0] == "update_entity"]
+    assert len(updates) >= 2 and {item[1] for item in updates} == {"entity-1"}, transport
+    assert [item[2] for item in updates] == list(range(1, len(updates) + 1))
+    assert '"expanded":' not in json.dumps(updates)
+    replaced, = [item for item in transport if item[0] == "replace_entity"]
+    assert replaced[1:3] == ("entity-1", len(updates) + 1)
+    assert transport.index(replaced) > transport.index(sends[1])
+    final_card = replaced[3]
+    assert final_card["header"] == result_header
+    updates_text = json.dumps(updates + [replaced], ensure_ascii=False)
+    for detail in ("操作浏览器 → https://example.com/start?mid=1", "操作浏览器 → https://example.com/final?page=7",
+                   "搜索网页 → Feishu CardKit", "搜索文件 → README.md · workspace/docs", "运行终端 → printf head … wc -l result.md",
+                   "读取技能 → article-archival", "读取 → workspace/article.md", "/demo/归档.md"):
+        assert detail in updates_text, detail
+    for undisplayed in ("fixture-password", "fixture-token", "fixture-session", "fixture-file-body", "fixture-stdout",
+                        str(Path.home())):
+        assert undisplayed not in updates_text, undisplayed
+    assert "先定位文章" in updates_text and "已完成" in updates_text
+    history = [action["params"]["element"]["columns"][0] for update in updates for action in update[3]
+               if action["params"].get("element_id") == "history"]
+    final_body = final_card["body"]["elements"][0]["columns"][0]["elements"]
+    final_panel = final_body[2]
+    assert final_panel["header"]["title"]["content"] == "9 步"
+    assert history[-1]["vertical_spacing"] == "2px"
+    rows = final_panel["elements"][0]["columns"][0]["elements"]
+    assert [row["content"] for row in rows[:2]] == ["开始处理", "先定位文章"], history
+    assert [row["icon"]["token"] for row in rows] == [
+        "chat_outlined", "chat_outlined", "search_outlined", "doc-search_outlined", "browser-mac_outlined",
+        "codeblock_outlined", "wiki-book_outlined", "doc_outlined", "edit_outlined",
+    ]
+    assert all(row["icon"]["tag"] == "standard_icon" and row["icon"]["color"] == "grey" for row in rows)
+    terminal = rows[5]
+    assert terminal["tag"] == "div" and terminal["text"]["lines"] == 2
+    assert terminal["text"]["content"] == "运行终端 → printf head … wc -l result.md · 完成"
+    assert any(update["elements"][-1].get("text", {}).get("lines") == 2
+               and update["elements"][-1]["text"]["content"].endswith(" · 运行中") for update in history)
+    latest = [action["params"]["element"]["columns"][0]["elements"][0] for update in updates for action in update[3]
+              if action["params"].get("element_id") == "latest"]
+    terminal_preview = next(row for row in latest if row["tag"] == "div")
+    assert terminal_preview["text"]["lines"] == 1
+    assert terminal_preview["text"]["content"] == "运行终端 → printf head … wc -l result.md · 运行中"
+    latest_at_end = final_body[1]["columns"][0]["elements"][0]
+    assert latest_at_end["icon"] == {"tag": "standard_icon", "token": "edit_outlined", "color": "grey"}
+    assert latest_at_end["content"].startswith("写入 → ")
+    assert rows[-1] == latest_at_end
+    print("PASS: official Feishu tools preserved, two messages, one updating entity, one collapsed history")
+
+    transport.clear()
+    await adapter._send_card_message("smoke-dm", sends[1][2], {"thread_id": "smoke-thread"},
+                                     reply_to="topic-anchor")
+    assert transport[0][3:] == ("topic-anchor", {"thread_id": "smoke-thread"})
+
+    async def quick_reply(_event):
+        return "已经归档。"
+
+    adapter.set_message_handler(quick_reply)
+    for failure, label in (("timeout", "结果待确认"), ("all_rejected", "未完成"), ("card_rejected", "已完成")):
+        transport.clear()
+        result_failure = failure
+        await adapter._process_message_in_task(
+            MessageEvent(text="交付测试", source=source, message_id=failure), "smoke-session")
+        final, = [item[3] for item in transport if item[0] == "replace_entity"]
+        assert final["header"]["text_tag_list"][0]["text"]["content"] == label
+        assert transport.count(("failed_result_attempt", failure)) == 1
+        if failure == "timeout":
+            assert [item[1] for item in transport if item[0] == "send_message"] == ["interactive"]
+    result_failure = None
+    print("PASS: final timeout remains unconfirmed; fallback status matches actual delivery")
+
+    transport.clear()
+    reject_cardkit = True
+    await adapter._process_message_in_task(
+        MessageEvent(text="再归档一篇", source=source, message_id="incoming-2"), "smoke-session")
+    sends = [item for item in transport if item[0] == "send_message"]
+    assert len(sends) == 1 and sends[0][1] in {"text", "post"}, transport
+    print("PASS: a CardKit refusal leaves the regular Feishu final delivery working")
+    shutdown_plugin_stream_hook_dispatcher()
+
+    config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+    config.write_text("plugins:\n  enabled: [feishu]\n")
+    discover_plugins(force=True)
+    assert platform_registry.get("feishu").plugin_name == "feishu"
+    print("PASS: disabling the extension restores the official Feishu adapter")
+
+
+def main():
+    checkout, official_plugin = map(Path, sys.argv[1:3])
+    sys.path.insert(0, str(checkout.resolve()))
+    plugin = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix="scribe-feishu-cards-") as folder:
+        home = Path(folder)
+        shutil.copytree(official_plugin, home / "plugins" / "feishu", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(plugin, home / "plugins" / plugin.name, ignore=shutil.ignore_patterns("__pycache__"))
+        (home / "config.yaml").write_text(
+            "plugins:\n  enabled: [feishu, scribe-feishu-cards]\n  entries:\n"
+            "    scribe-feishu-cards:\n      settings:\n"
+            f"        display_name: {FIXTURE_TITLE}\n")
+        os.environ["HERMES_HOME"] = folder
+        os.environ.setdefault("HERMES_DISABLE_LAZY_INSTALLS", "1")
+        from hermes_cli.plugin_validate import validate_plugin_dir
+
+        # The catalog probe uses another empty home, so the official adapter is absent there.
+        report = validate_plugin_dir(home / "plugins" / plugin.name)
+        assert report.ok, report.failures
+        assert not any("but register() did not register" in warning for warning in report.warnings), report.warnings
+        print("PASS: clean catalog probe validates the declared hooks without the official adapter")
+        asyncio.run(exercise())
+
+
+if __name__ == "__main__":
+    main()
