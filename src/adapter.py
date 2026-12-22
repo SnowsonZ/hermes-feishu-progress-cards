@@ -103,10 +103,11 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             _enqueue(state, turn_id, Progress.finish_tool, tool_call_id, failed, detail)
 
     class ScribeCardsAdapter(official_adapter):
-        async def connect(self):
-            connected = await super().connect()
-            with suppress(Exception):
-                await self._run_blocking(_cardkit)
+        async def connect(self, *args, **kwargs):
+            connected = await super().connect(*args, **kwargs)
+            if connected:
+                with suppress(Exception):
+                    await self._run_blocking(_cardkit)
             return connected
 
         async def disconnect(self):
