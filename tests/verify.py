@@ -24,6 +24,7 @@ async def exercise():
     from tools.registry import registry
 
     discover_plugins()
+    assert "lark_oapi.api.cardkit.v1" not in sys.modules, "cardkit must stay lazy during plugin registration"
     entry = platform_registry.get("feishu")
     assert entry.plugin_name == "scribe-feishu-cards", entry
     assert registry.get_entry("feishu_doc_read") is not None
@@ -126,6 +127,8 @@ async def exercise():
         return "已经归档。"
 
     adapter.set_message_handler(produces_reply)
+    # Offline test skips connect(); warm cardkit here before the timed progress-update fixture.
+    import lark_oapi.api.cardkit.v1  # noqa: F401
     source = adapter.build_source(chat_id="smoke-dm", chat_type="dm", user_id="offline-user")
     await adapter._process_message_in_task(
         MessageEvent(text="归档这篇文章", source=source, message_id="incoming-1"), "smoke-session")

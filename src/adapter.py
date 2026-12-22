@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import threading
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -10,7 +11,6 @@ from dataclasses import dataclass, field
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import ProcessingOutcome
 from gateway.session_context import bound_session_env
-from lark_oapi.api.cardkit import v1 as cardkit
 
 from .cards import DEFAULT_DISPLAY_NAME, MAX_RESULT_BYTES, TOOL_DISPLAY, Progress, ProgressView, Step, line_text, process_card, progress_actions, result_card
 from .details import TERMINAL_HISTORY_COLUMNS, browser_result_url, terminal_preview, tool_detail
@@ -18,6 +18,19 @@ from .details import TERMINAL_HISTORY_COLUMNS, browser_result_url, terminal_prev
 logger = logging.getLogger(__name__)
 UPDATE_INTERVAL = 0.8
 ACK_UNCERTAIN = "scribe_card_ack_uncertain"
+
+_cardkit_module = None
+_cardkit_lock = threading.Lock()
+
+
+def _cardkit():
+    global _cardkit_module
+    if _cardkit_module is None:
+        with _cardkit_lock:
+            if _cardkit_module is None:
+                from lark_oapi.api.cardkit import v1 as cardkit_v1
+                _cardkit_module = cardkit_v1
+    return _cardkit_module
 
 
 def _json(value):
@@ -90,6 +103,12 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             _enqueue(state, turn_id, Progress.finish_tool, tool_call_id, failed, detail)
 
     class ScribeCardsAdapter(official_adapter):
+        async def connect(self):
+            connected = await super().connect()
+            with suppress(Exception):
+                await self._run_blocking(_cardkit)
+            return connected
+
         async def disconnect(self):
             for key, state in list(active.items()):
                 if state.adapter is self:
@@ -189,10 +208,11 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             return self._finalize_send_result(response, "Scribe card send failed")
 
         async def _open_progress(self, state):
+            ck = await self._run_blocking(_cardkit)
             snapshot = state.progress.presentation()
             payload = _json(process_card(snapshot, display_name=display_name))
-            body = cardkit.CreateCardRequestBody.builder().type("card_json").data(payload).build()
-            request = cardkit.CreateCardRequest.builder().request_body(body).build()
+            body = ck.CreateCardRequestBody.builder().type("card_json").data(payload).build()
+            request = ck.CreateCardRequest.builder().request_body(body).build()
             response = await self._run_blocking(self._client.cardkit.v1.card.create, request)
             card_id = self._extract_response_field(response, "card_id")
             if not card_id:
@@ -216,16 +236,18 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             state.sequence += 1
             card_service = self._client.cardkit.v1.card
             if snapshot.status != previous.status:
+                ck = await self._run_blocking(_cardkit)
                 # Component updates can't change the native header template or its status tag.
                 payload = _json(process_card(snapshot, display_name=display_name))
-                card = cardkit.Card.builder().type("card_json").data(payload).build()
-                body = cardkit.UpdateCardRequestBody.builder().sequence(state.sequence).card(card).build()
-                request = cardkit.UpdateCardRequest.builder().card_id(state.card_id).request_body(body).build()
+                card = ck.Card.builder().type("card_json").data(payload).build()
+                body = ck.UpdateCardRequestBody.builder().sequence(state.sequence).card(card).build()
+                request = ck.UpdateCardRequest.builder().card_id(state.card_id).request_body(body).build()
                 response = await self._run_blocking(card_service.update, request)
             else:
+                ck = await self._run_blocking(_cardkit)
                 actions = progress_actions(snapshot, previous)
-                body = cardkit.BatchUpdateCardRequestBody.builder().sequence(state.sequence).actions(_json(actions)).build()
-                request = cardkit.BatchUpdateCardRequest.builder().card_id(state.card_id).request_body(body).build()
+                body = ck.BatchUpdateCardRequestBody.builder().sequence(state.sequence).actions(_json(actions)).build()
+                request = ck.BatchUpdateCardRequest.builder().card_id(state.card_id).request_body(body).build()
                 response = await self._run_blocking(card_service.batch_update, request)
             if self._response_succeeded(response):
                 state.displayed = snapshot
