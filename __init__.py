@@ -33,7 +33,13 @@ def register(ctx):
 
     name = ctx.get_config("display_name", DEFAULT_DISPLAY_NAME)
     display_name = (line_text(name, 40) if isinstance(name, str) else "") or DEFAULT_DISPLAY_NAME
-    adapter_type, hooks = build_adapter(entry.adapter_factory, ctx.redact_text, display_name=display_name)
+    manager = getattr(ctx, "_manager", None)
+    active = getattr(manager, "_scribe_feishu_cards_active", None)
+    if active is None:
+        active = {}
+        if manager is not None:
+            manager._scribe_feishu_cards_active = active
+    adapter_type, hooks = build_adapter(entry.adapter_factory, ctx.redact_text, display_name=display_name, active=active)
     kwargs = {field.name: getattr(entry, field.name) for field in dataclasses.fields(entry)
               if field.name not in {"source", "plugin_name", "adapter_factory"}}
     if ctx.register_platform(adapter_factory=adapter_type, **kwargs) is None:

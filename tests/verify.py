@@ -237,6 +237,43 @@ async def exercise():
     sends = [item for item in transport if item[0] == "send_message"]
     assert len(sends) == 1 and sends[0][1] in {"text", "post"}, transport
     print("PASS: a CardKit refusal leaves the regular Feishu final delivery working")
+
+    # Hermes v1.1 plugin auto-update force-rediscovers every plugin while live platform
+    # adapters stay connected when the wrapper plugin's own source did not change. The
+    # re-registered hooks must keep updating the card owned by that live adapter.
+    transport.clear()
+    reject_cardkit = False
+
+    async def reloaded_reply(event):
+        tokens = set_session_vars(
+            platform="feishu", chat_id=event.source.chat_id, message_id=event.message_id,
+            chat_type="dm", profile="scribe",
+        )
+        try:
+            invoke_hook("on_tool_start", tool_name="terminal", tool_call_id="reload-1",
+                        args={"command": "echo reload-check"}, turn_id="reload-turn",
+                        api_request_id="reload-turn:api:1")
+            await asyncio.sleep(0.2)
+            invoke_hook("post_tool_call", tool_name="terminal", tool_call_id="reload-1",
+                        turn_id="reload-turn", status="completed")
+            await asyncio.sleep(0.2)
+        finally:
+            clear_session_vars(tokens)
+        return "重载测试完成。"
+
+    discover_plugins(force=True)
+    assert platform_registry.get("feishu").plugin_name == "scribe-feishu-cards"
+    adapter.set_message_handler(reloaded_reply)
+    await adapter._process_message_in_task(
+        MessageEvent(text="重载后测试", source=source, message_id="after-reload"), "reload-session")
+    progress = next(item[3] for item in reversed(transport) if item[0] == "replace_entity")
+    detail_elements = progress["body"]["elements"][0]["columns"][0]["elements"]
+    panel = next(item for item in detail_elements if item["tag"] == "collapsible_panel")
+    assert panel["header"]["title"]["content"] == "1 步", json.dumps(panel, ensure_ascii=False)
+    rows = panel["elements"][0]["columns"][0]["elements"]
+    assert any("运行终端 → echo reload-check" in (row.get("content") or row.get("text", {}).get("content", ""))
+               for row in rows), rows
+    print("PASS: hooks stay connected to the live adapter after forced plugin rediscovery")
     shutdown_plugin_stream_hook_dispatcher()
 
     config = Path(os.environ["HERMES_HOME"]) / "config.yaml"

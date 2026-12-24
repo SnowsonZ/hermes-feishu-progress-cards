@@ -60,8 +60,10 @@ class ActiveCard:
     result_card_rejected: bool = False
 
 
-def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME):
-    active = {}
+def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME, active=None):
+    # Registration owns this map so hooks re-registered by a forced plugin reload keep
+    # updating the card held by the adapter that is still live in the gateway.
+    active = {} if active is None else active
     final_turn = ContextVar("scribe_feishu_result", default=None)
 
     def _current_card():
