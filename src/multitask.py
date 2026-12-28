@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .cards import RECENT_STEPS, TOOL_DISPLAY, line_text, batch_progress_card, batch_result_card
+from . import wechat_prefetch
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "worker_cwd": "",
     "history_retention_days": 30.0,
     "fast_reuse_enabled": True,
+    "wechat_prefetch_enabled": True,
+    "wechat_prefetch_timeout_seconds": 8.0,
 }
 
 
@@ -180,15 +183,57 @@ def normalize_source_key(url: str) -> str:
     return urlunsplit((parts.scheme.lower() or "https", host, path, urlencode(query), ""))
 
 
-def build_worker_prompt(task: dict[str, Any]) -> str:
+def build_worker_prompt(task: dict[str, Any], *, prefetch: Optional[dict[str, Any]] = None) -> str:
     marker = f"SCRIBE-MULTITASK:{task['id']}"
-    return (
+    prompt = (
         f"{marker}\n"
         f"[独立归档任务 #{task['id']}]\n"
         "你正在以 scribe 身份在独立会话中处理一条任务；不要等待或引用其他任务。\n"
         f"来源链接：{task.get('url') or ''}\n"
         "用户原始消息（可能包含多个链接；本任务只处理“来源链接”这一条，消息中的其他链接一律忽略）：\n"
         f"{task.get('text') or ''}\n\n"
+    )
+    if prefetch and prefetch.get("ok"):
+        candidates = prefetch.get("vision_candidates") or []
+        if candidates:
+            candidate_text = "；".join(
+                f"#{item.get('index')}/rank{item.get('rank')}"
+                f"（{'推荐' if item.get('recommended') else '备选'}，score={item.get('score', 0)}，"
+                f"图注={item.get('caption') or item.get('alt') or '无'}，"
+                f"下文={line_text(item.get('context_after') or '', 60) or '无'}）"
+                for item in candidates
+            )
+        else:
+            candidate_text = "无高置信候选（正文/图注已足够理解时可不调用 vision）"
+        summary = prefetch.get("image_summary") or {}
+        prompt += (
+            "预取素材（插件已用 curl + Python 配方确定性抓取；成功。不要再用 browser / web_extract / curl 重复抓取同一篇文章，直接读取以下素材开始归档）：\n"
+            f"- 可读素材（元信息+正文+图片清单与上下文）：{prefetch.get('material_md')}\n"
+            f"- 结构化素材 JSON（含正文、全部图片 URL/data-src/alt/图注/上下文/分类）：{prefetch.get('material_json')}\n"
+            f"- 正文纯文本：{prefetch.get('body_path')}\n"
+            f"- 已提取要点：标题={prefetch.get('title') or '空'}；公众号={prefetch.get('account') or '空'}；"
+            f"作者={prefetch.get('author') or '空'}；发布时间={prefetch.get('publish_time') or '空'}；"
+            f"正文约 {prefetch.get('body_len') or 0} 字；图片 {summary.get('total', prefetch.get('image_count', 0))} 张"
+            f"（候选 {summary.get('candidates', len(candidates))}，已过滤 {summary.get('skipped', 0)}）。\n"
+            "- 这是已抓取的来源快照；仍按当前 profile 主规则与 article-archival skill 核验、写作、查重、落盘并生成 HTML；"
+            "不要因预取而省略必要核查或臆造内容。若素材与页面不一致或确有关键缺口（如关键图表信息缺失），只针对缺口补充提取。\n"
+            "图片与 vision 规则（务必遵守，避免无效调用）：\n"
+            "- 素材已对图片做确定性去占位/去重/去装饰广告/尺寸过滤，并按正文上下文排序；原始图片信息完整保留在 material.json，不要删除关键图片。\n"
+            f"- vision 候选（仅为确定性预判/排序，不是必须核验的清单）：{candidate_text}。\n"
+            "- 选配图时结合 material.json 的全部图片清单、正文语境和原文图注自行判断，不要局限于候选清单；"
+            "直接支撑核心机制、数据对比或关键证据的图（如片场/多机位、三维重建/高斯、软件界面、流程图）应优先保留并写明来源与图注。\n"
+            "- 默认优先依据正文、图注、alt 与上下文写作并按需保留原图（可按 skill 注明未做独立视觉核验）；"
+            "若保留的关键图（数据图表、软件界面、流程/重建截图等）含正文与图注未给出的可见文字、数字、界面标签或流程标注，"
+            "且这些信息实质影响核心论证，应视为“正文与图注不足以说明”，调用 vision_analyze 核验图意并转录关键可见文字/图号。\n"
+            "- 单篇通常不超过 2 次 vision：先核验最关键的 1 张；仅当第二张图分别支撑另一个核心论点且其可见信息无法从正文/图注确认时才核验第 2 张。"
+            "禁止为候选清单逐张调用 vision，禁止对同一张图重复调用，不要用 delegate_task/子代理批量做图片视觉核验。\n"
+            "- 若确需核验，先把该候选图下载/保存为本地文件再调用 vision_analyze；本环境会拦截远程图片 URL（blocked URL），不要直接对远程 URL 调用。\n"
+            "- 不要对分类为 skipped 的装饰/广告/重复/占位/过小图片调用 vision；不要臆造未核验的图意。"
+            "skipped 只是 vision 优先级预判，不会删除材料，关键原图信息始终保留在 material.json。"
+            "若正文明确显示某张被筛掉的图实质支撑核心证据，可先核对原始信息再按需复核，不得因预判漏掉必要核验。\n"
+            "- 需要保留的关键原图仍按 skill 保存到对应 assets/<笔记名>/ 并在正文就近插入。\n\n"
+        )
+    prompt += (
         "要求：\n"
         "1. 只处理上面这一条来源；按当前 profile 的主规则与适用 skill（article-archival 等）完成归档/阅读请求。\n"
         "2. 若该来源已有正式归档，复用旧档，不重复创建笔记；若没有，则写入 Markdown 并生成/确认单文件离线 HTML 阅读附件。\n"
@@ -199,6 +244,7 @@ def build_worker_prompt(task: dict[str, Any]) -> str:
         "5. status=done/reused 时 md_path 必须指向实际存在的 Markdown 文件，html_path 指向实际存在的 HTML 附件；"
         "status=failed 时填写 error。\n"
     )
+    return prompt
 
 
 def parse_worker_output(stdout: str) -> dict[str, Any]:
@@ -299,6 +345,7 @@ class Orchestrator:
         self.data_dir = Path(data_dir)
         self.db_path = Path(store_path) if store_path else self.data_dir / "multitask.sqlite3"
         self.log_dir = Path(log_dir) if log_dir else self.data_dir / "worker-logs"
+        self.prefetch_dir = self.data_dir / "prefetch"
         self.display_name = display_name or "Scribe"
         self.profile_name = self.settings.get("worker_profile") or _profile_name_from_home(
             Path(profile_home) if profile_home else None
@@ -357,6 +404,8 @@ class Orchestrator:
             "worker_cwd": str(raw.get("worker_cwd") or ""),
             "history_retention_days": as_float("history_retention_days", 0.0),
             "fast_reuse_enabled": raw.get("fast_reuse_enabled", True) not in (False, "false", "0", 0),
+            "wechat_prefetch_enabled": raw.get("wechat_prefetch_enabled", True) not in (False, "false", "0", 0),
+            "wechat_prefetch_timeout_seconds": as_float("wechat_prefetch_timeout_seconds", 0.05),
         }
 
     # ── database ─────────────────────────────────────────────────────────
@@ -540,6 +589,11 @@ class Orchestrator:
                         os.chmod(path, 0o600)
         except OSError:
             pass
+        try:
+            self.prefetch_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.prefetch_dir, 0o700)
+        except OSError:
+            pass
         return open_batches
 
     def _prune_history_sync(self) -> None:
@@ -573,6 +627,19 @@ class Orchestrator:
             pass
         except Exception:
             logger.debug("multitask log prune skipped", exc_info=True)
+        try:
+            for entry in self.prefetch_dir.iterdir():
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                try:
+                    if entry.stat().st_mtime < cutoff:
+                        shutil.rmtree(entry, ignore_errors=True)
+                except OSError:
+                    continue
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.debug("multitask prefetch prune skipped", exc_info=True)
 
     def _tool_detail(self, tool: str, args: dict[str, Any]) -> str:
         try:
@@ -1063,6 +1130,62 @@ class Orchestrator:
         return {"status": "reused", "title": title, "summary": summary,
                 "md_path": str(md_path), "html_path": str(html_path), "error": ""}
 
+    @staticmethod
+    def _remove_prefetch_path(path: Path) -> None:
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
+
+    async def _prefetch_wechat(self, task: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Deterministically fetch a new WeChat article before the LLM worker.
+
+        Returns None on disabled/non-WeChat/any failure so the original worker prompt
+        path stays unchanged. Never calls a model, Feishu, or writes the Archive.
+        """
+        if not self.settings.get("wechat_prefetch_enabled", True):
+            return None
+        source = str(task.get("url") or "").strip()
+        if not wechat_prefetch.is_wechat_url(source):
+            return None
+        try:
+            self.prefetch_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.prefetch_dir, 0o700)
+        except OSError:
+            return None
+        task_id = int(task["id"])
+        attempt = int(task.get("attempts") or 1)
+        workdir = self.prefetch_dir / f"task-{task_id}-attempt-{attempt}"
+        for stale in self.prefetch_dir.glob(f"task-{task_id}-attempt-*"):
+            if stale != workdir:
+                self._remove_prefetch_path(stale)
+        self._remove_prefetch_path(workdir)
+        timeout = float(self.settings.get("wechat_prefetch_timeout_seconds", 8.0))
+        try:
+            result = await asyncio.wait_for(
+                wechat_prefetch.prefetch_wechat_article(source, timeout=timeout, workdir=workdir),
+                timeout=timeout + 2.0,
+            )
+        except asyncio.CancelledError:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise
+        except asyncio.TimeoutError:
+            shutil.rmtree(workdir, ignore_errors=True)
+            logger.info("Scribe wechat prefetch timed out task=%s", task_id)
+            return {"ok": False, "reason": "timeout"}
+        except Exception:
+            shutil.rmtree(workdir, ignore_errors=True)
+            logger.debug("Scribe wechat prefetch failed task=%s", task_id, exc_info=True)
+            return {"ok": False, "reason": "unexpected_error"}
+        if not result or not result.get("ok"):
+            logger.info("Scribe wechat prefetch fallback task=%s reason=%s",
+                        task_id, (result or {}).get("reason") or "unknown")
+            return {"ok": False, "reason": (result or {}).get("reason") or "unknown"}
+        return result
+
     async def _spawn_worker_subprocess(self, task: sqlite3.Row, prompt: str) -> dict[str, Any]:
         binary = self.settings["worker_bin"] or _find_hermes_bin()
         args = [binary]
@@ -1333,7 +1456,21 @@ class Orchestrator:
                 self._complete_task(tid, fast, log_path)
                 logger.info("Scribe task %s reused via archive fast path", tid)
                 return
-            prompt = build_worker_prompt(dict(task))
+            prefetch = None
+            try:
+                prefetch = await self._prefetch_wechat(dict(task))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Scribe wechat prefetch precheck failed", exc_info=True)
+                prefetch = {"ok": False, "reason": "unexpected_error"}
+            prompt = build_worker_prompt(dict(task), prefetch=prefetch)
+            if prefetch and prefetch.get("ok"):
+                prefetch_note = f"prefetch=ok task={tid}\n"
+            elif prefetch:
+                prefetch_note = f"prefetch=fallback task={tid} reason={prefetch.get('reason') or 'unknown'}\n"
+            else:
+                prefetch_note = ""
             result_awaitable = (self._runner(dict(task), prompt) if self._runner is not None
                                 else self._spawn_worker_subprocess(task, prompt))  # type: ignore[arg-type]
             result = await asyncio.wait_for(result_awaitable, timeout=float(self.settings["worker_timeout_seconds"]))
@@ -1351,7 +1488,7 @@ class Orchestrator:
                     stdout = final_text
             log_path = self._write_log(
                 task,
-                f"task={tid} attempt={task.get('attempts', 1)} exit={code}\n\n"
+                f"task={tid} attempt={task.get('attempts', 1)} exit={code}\n{prefetch_note}\n"
                 f"stdout:\n{_log_text(stdout)}\n\nstderr:\n{_log_text(stderr)}\n",
             )
             if code != 0:
@@ -1868,5 +2005,5 @@ class Orchestrator:
 # Re-export for tests and integrations that want to inspect prompt format.
 __all__ = [
     "Orchestrator", "DEFAULT_SETTINGS", "build_worker_prompt", "parse_worker_output",
-    "extract_urls", "normalize_source_key", "stable_uuid",
+    "extract_urls", "normalize_source_key", "stable_uuid", "wechat_prefetch",
 ]

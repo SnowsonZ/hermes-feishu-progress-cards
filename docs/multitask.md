@@ -63,6 +63,30 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL，`PRAGMA use
   任一条件不满足（未找到/多匹配/索引不可读/脚本缺失或超时/部分归档/元数据无法解析/产物损坏或哈希
   不一致/media_probe 非 live_ok/配置关闭）都回退原 LLM worker 路径；不同 URL 或新内容不会被误复用（只认
   find 脚本的 `source` 规范化匹配）。快速复用耗时通常为 find（约 0.2–0.3s）+ render 校验（约 3–4s）。
+- **微信新文确定性预取（`wechat_prefetch_enabled: true` 默认开启）**：fast-reuse 未命中且来源为
+  `mp.weixin.qq.com` 时，在启动 LLM worker 之前，插件用 `curl`（Chrome UA、`--max-time` 有界超时、
+  不重试）抓取一次页面，并用内置 Python 解析配方提取标题、作者、公众号、发布时间、正文（保留段落
+  结构，兼容 `#js_content` 与 `content_noencode`）及图片清单（原始 URL、`data-src`、`alt`、尺寸、
+  图注/前后文）。验证壳（如 `secitptpage/verify.html` / “环境异常，完成验证后即可继续访问”）、
+  无 `#js_content`、正文过短、标题缺失、空/二进制异常响应、curl 失败/超时或非 2xx 均直接判定预取
+  失败并**回退原 worker 路径**（prompt 与结果格式完全不变，不阻塞、不丢任务；预取单次 curl 不反复
+  重试）。成功素材写入 `plugin-data/scribe-feishu-cards/prefetch/task-<id>-attempt-<n>/`
+  （目录 700、文件 600）：`material.json`、`material.md`、`body.txt`；不写 Archive、不调用模型、
+  不发飞书，随 `history_retention_days` 清理旧目录及同一 task 重试的旧 attempt 目录。
+- **图片/vision 精简**：预取素材按正文上下文对图片做确定性分类：去占位/重复/装饰/广告/过小图，
+  按数据、图表、截图、架构、对比及核心机制词（片场/多机位/重建/高斯/导演台/界面/流程等）排序，
+  写入 `vision_candidates`（最多 5 个候选，按优先级排序，前 2 个推荐）与每张图的
+  `classification/reason/score`；全部原始图片信息仍保留在 `material.json`。
+  worker prompt 注入素材路径、元数据要点与明确规则：直接基于已抓取素材归档，不再用
+  `browser`/`web_extract`/`curl` 重复抓同文；选配图结合 `material.json` 全部图片清单、正文语境与
+  原文图注，不局限于候选；仅对实质影响论证/信息、正文与图注不足以说明的关键图调用
+  `vision_analyze`，通常单篇不超过 2 次（先核验最关键 1 张；仅当第二张分别支撑另一核心论点时再核验），
+  需多张且工具支持时可在同一回合并行调用；关键图若含正文/图注未给出的可见文字、数字、界面标签或
+  流程标注且实质影响论证，应按需要核验并转录关键文字；远程图片 URL 先下载为本地文件再调用；
+  不对 `skipped` 装饰/广告/重复/占位/过小图调用 vision，不臆造图意；若正文明确显示某图实为关键
+  证据可复核，不强制跳过必要核验；不用 `delegate_task`/子代理批量做图片视觉核验。
+  非微信/预取失败/关闭开关时 prompt 保持原样，仍按 skill 核验与写作；预取失败原因记入 worker 日志
+  （`prefetch=fallback ...`），成功后日志记 `prefetch=ok`。
 - 默认 worker 命令：`hermes -p <profile> chat --format stream-json --oneshot -q <prompt>`（需要 Hermes
   1.1.0+）；`<profile>` 从插件 profile home 推导或由 `worker_profile` 配置。子进程使用
   `start_new_session=True`，拥有独立进程组；逐行读取 stdout JSONL，不向任何飞书渠道发送。
@@ -147,6 +171,8 @@ plugins:
         worker_cwd: ""
         history_retention_days: 30
         fast_reuse_enabled: true
+        wechat_prefetch_enabled: true
+        wechat_prefetch_timeout_seconds: 8
 display:
   busy_input_mode: queue
   platforms:

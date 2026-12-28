@@ -1,6 +1,6 @@
 name: scribe-feishu-cards
 label: Scribe Feishu Cards
-version: 0.2.9
+version: 0.2.10
 requires_hermes: ">=1.1.0"
 description: Render one updating progress card and one final result card in Feishu or Lark direct messages, and aggregate multi-link archive tasks into one progress card and one result card.
 python_dependencies:
@@ -96,3 +96,13 @@ config_schema:
     default: true
     label: Fast archive reuse
     description: Reuse a complete existing archive via find_archive_source.py + render_archive_html.py without an LLM worker; fall back to the worker when missing or uncertain.
+  wechat_prefetch_enabled:
+    type: bool
+    default: true
+    label: WeChat deterministic prefetch
+    description: For new mp.weixin.qq.com links after fast-reuse misses, fetch one bounded curl snapshot with metadata/body/images before the worker and inject the material path and image rules into the prompt; any failure falls back to the original worker path.
+  wechat_prefetch_timeout_seconds:
+    type: float
+    default: 8
+    label: WeChat prefetch timeout (seconds)
+    description: Bounded timeout for the single Chrome-UA curl prefetch of a WeChat article.

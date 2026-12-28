@@ -10,7 +10,9 @@ import asyncio
 import json
 import os
 import sqlite3
+import stat
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from support import (
@@ -1494,6 +1496,332 @@ async def test_fast_reuse_concurrent_dedupe():
     print("PASS: concurrent fast-reuse batch has zero model calls, one card pair, deduped uploads, replay/restart idempotent")
 
 
+WECHAT_URL = "https://mp.weixin.qq.com/s/prefetch-fixture-1"
+
+
+def _wechat_success_html():
+    paragraphs = [
+        f"第{i}段：这是用于验证微信文章正文段落结构、事实信息与配图上下文的测试正文，包含足够长度以确保不会被判定为正文过短，并保留原文信息。" * 2
+        for i in range(1, 11)
+    ]
+    parts = [
+        '<html><head><meta property="og:title" content="微信预取标题" />',
+        '<meta name="author" content="作者甲" />',
+        '<meta property="og:description" content="一句话摘要" />',
+        '<script>var nickname = htmlDecode("测试公众号");var createTime = \'2026-12-28 10:00\';var ct = "1798423200";</script>',
+        '</head><body><h1 id="activity-name">微信预取标题</h1>',
+        '<div class="rich_media_content" id="js_content" style="visibility: hidden;">',
+        f"<p>{paragraphs[0]}</p><p>{paragraphs[1]}</p>",
+        f"<p>{paragraphs[2]} 如下数据对比图展示了三个模型在测试集上的表现，这组数据与结论密切相关。</p>",
+        '<figure><img alt="图1 性能对比" data-src="https://mmbiz.qpic.cn/mmbiz_png/chart1/640?wx_fmt=png&amp;from=appmsg" '
+        'data-w="1200" data-ratio="0.6" data-type="png" />',
+        '<figcaption>图1：三个模型性能对比（数据来源：实测）</figcaption></figure>',
+        '<img alt="图1 性能对比" data-src="https://mmbiz.qpic.cn/mmbiz_png/chart1/640?wx_fmt=png&amp;from=appmsg" '
+        'data-w="1200" data-ratio="0.6" data-type="png" />',
+        f"<p>{paragraphs[3]}</p><p>{paragraphs[4]} 系统架构流程如下图所示，说明数据如何进入训练与推理。</p>",
+        '<img alt="图2 架构流程" data-src="https://mmbiz.qpic.cn/mmbiz_png/arch2/640?wx_fmt=png&amp;from=appmsg" '
+        'data-w="1000" data-ratio="0.5" data-type="png" />',
+        f"<p>{paragraphs[5]}</p>",
+        '<img alt="分隔线" data-src="https://mmbiz.qpic.cn/mmbiz_png/divider3/640?wx_fmt=png" data-w="900" data-ratio="0.5" />',
+        '<img alt="扫码关注领取福利" data-src="https://mmbiz.qpic.cn/mmbiz_png/qr4/640?wx_fmt=png" data-w="600" data-ratio="1" />',
+        f"<p>{paragraphs[6]} 扫码关注公众号，领取福利优惠。</p>",
+        '<img alt="icon" data-src="https://mmbiz.qpic.cn/mmbiz_png/icon5/640?wx_fmt=png" data-w="32" data-ratio="1" />',
+        '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="" />',
+        f"<p>{paragraphs[7]}</p><p>{paragraphs[8]}</p><p>{paragraphs[9]}</p>",
+        '</div><script>var ignored = "not body";</script></body></html>',
+    ]
+    return "".join(parts)
+
+
+def _wechat_fixture(tmp: Path, name: str, content) -> Path:
+    path = tmp / name
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+@contextmanager
+def fake_wechat_curl(tmp: Path, fixture: Path, *, status: str = "200", exit_code: int = 0,
+                     sleep: float = 0.0, calls_name: str = "curl.calls"):
+    script = tmp / f"fake_curl_{time.monotonic_ns()}.py"
+    calls = tmp / calls_name
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import shutil,sys,time\n"
+        "args=sys.argv[1:]\n"
+        f"open({str(calls)!r},'a',encoding='utf-8').write(' '.join(args)+'\\n')\n"
+        f"time.sleep({sleep!r})\n"
+        f"if {exit_code!r}:\n"
+        "    print('curl: (22) simulated upstream failure', file=sys.stderr)\n"
+        f"    sys.exit({exit_code!r})\n"
+        "out=args[args.index('-o')+1]\n"
+        f"shutil.copyfile({str(fixture)!r}, out)\n"
+        f"print({status!r})\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    previous = os.environ.get(multitask.wechat_prefetch.CURL_BINARY_ENV)
+    os.environ[multitask.wechat_prefetch.CURL_BINARY_ENV] = str(script)
+    try:
+        yield calls
+    finally:
+        if previous is None:
+            os.environ.pop(multitask.wechat_prefetch.CURL_BINARY_ENV, None)
+        else:
+            os.environ[multitask.wechat_prefetch.CURL_BINARY_ENV] = previous
+
+
+async def test_wechat_prefetch_success_and_material():
+    with tempdir() as tmp:
+        fixture = _wechat_fixture(tmp, "wx-success.html", _wechat_success_html())
+        captured = []
+
+        async def runner(task, prompt):
+            captured.append((dict(task), prompt))
+            material_dir = tmp / "data" / "prefetch" / f"task-{task['id']}-attempt-1"
+            assert (material_dir / "material.json").is_file()
+            assert (material_dir / "material.md").is_file()
+            assert (material_dir / "body.txt").is_file()
+            assert not (material_dir / ".source.html").exists()
+            md, html = make_files(tmp, f"wx-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", "微信归档", md, html), "stderr": ""}
+
+        with fake_wechat_curl(tmp, fixture) as calls:
+            orch, transport = await bound_orchestrator(
+                tmp, runner=runner, max_parallel=1, wechat_prefetch_timeout_seconds=2.0)
+            await orch.pre_dispatch(make_event(f"归档 {WECHAT_URL}", message_id="m-wx-ok"), FakeGateway())
+            await wait_closed(orch, 1)
+            await transport.wait_documents(1)
+            assert calls.read_text(encoding="utf-8").count("\n") == 1
+            call_args = calls.read_text(encoding="utf-8")
+            assert "--max-time" in call_args and "Mozilla/5.0" in call_args and WECHAT_URL in call_args
+            assert "--retry" in call_args and " 0 " in call_args
+
+            material_dir = tmp / "data" / "prefetch" / "task-1-attempt-1"
+            assert material_dir.is_dir()
+            prefetch_root = tmp / "data" / "prefetch"
+            assert stat.S_IMODE(prefetch_root.stat().st_mode) == 0o700
+            assert stat.S_IMODE(material_dir.stat().st_mode) == 0o700
+            for name in ("material.json", "material.md", "body.txt"):
+                assert stat.S_IMODE((material_dir / name).stat().st_mode) == 0o600, name
+            assert sorted(path.name for path in material_dir.iterdir()) == ["body.txt", "material.json", "material.md"]
+            material = json.loads((material_dir / "material.json").read_text(encoding="utf-8"))
+            assert material["title"] == "微信预取标题"
+            assert material["author"] == "作者甲" and material["account"] == "测试公众号"
+            assert material["publish_time"] == "2026-12-28 10:00"
+            assert material["extraction_mode"] == "js_content" and material["body_visible_chars"] >= 500
+            assert material["paragraph_count"] >= 11 and "\n\n" in material["body"]
+            assert "第1段" in material["body"] and "第10段" in material["body"]
+            assert "not body" not in material["body"]
+            images = material["images"]
+            assert len(images) == 7 and material["image_summary"] == {
+                "total": 7, "candidates": 2, "skipped": 5,
+                "skipped_reasons": {"duplicate": 1, "decorative": 1, "ad_or_promo": 1, "too_small": 1, "placeholder": 1},
+            }, material["image_summary"]
+            chart, duplicate, arch, decorative, ad, tiny, placeholder = images
+            assert chart["classification"] == "candidate" and chart["vision_rank"] == 2 and chart["vision_recommended"]
+            assert chart["url"] == "https://mmbiz.qpic.cn/mmbiz_png/chart1/640?wx_fmt=png&from=appmsg"
+            assert chart["data_src"] == chart["url"] and "&amp;" not in chart["url"]
+            assert chart["width"] == 1200 and chart["height"] == 720 and chart["type"] == "png"
+            assert chart["alt"] == "图1 性能对比" and "性能对比" in chart["caption"]
+            assert "数据对比图" in chart["context_before"] and "图1" in chart["context_after"]
+            assert duplicate["classification"] == "skipped" and duplicate["reason"] == "duplicate_of_1"
+            assert arch["classification"] == "candidate" and arch["vision_rank"] == 1 and arch["vision_recommended"]
+            assert arch["alt"] == "图2 架构流程" and "系统架构流程" in arch["context_before"]
+            assert decorative["classification"] == "skipped" and decorative["reason"] == "decorative"
+            assert ad["classification"] == "skipped" and ad["reason"] == "ad_or_promo"
+            assert tiny["classification"] == "skipped" and tiny["reason"] == "too_small"
+            assert placeholder["classification"] == "skipped" and placeholder["reason"] == "placeholder"
+            assert placeholder["url"] == "" and "data:image" in placeholder["src"]
+            assert [c["index"] for c in material["vision_candidates"]] == [3, 1]
+            assert [c["rank"] for c in material["vision_candidates"]] == [1, 2]
+            material_md = (material_dir / "material.md").read_text(encoding="utf-8")
+            assert "第1段" in material_md and "图1 性能对比" in material_md
+            assert "https://mmbiz.qpic.cn/mmbiz_png/arch2/640" in material_md and "跳过 5 张" in material_md
+            assert (material_dir / "body.txt").read_text(encoding="utf-8").strip() == material["body"]
+
+        assert len(captured) == 1
+        task, prompt = captured[0]
+        assert task["status"] == "running" and task["url"] == WECHAT_URL
+        assert prompt.startswith(f"SCRIBE-MULTITASK:{task['id']}")
+        assert "预取素材（插件已用 curl + Python 配方确定性抓取；成功" in prompt
+        assert "不要再用 browser / web_extract / curl 重复抓取同一篇文章" in prompt
+        assert str(material_dir / "material.md") in prompt and str(material_dir / "material.json") in prompt
+        assert str(material_dir / "body.txt") in prompt
+        for expected in ("标题=微信预取标题", "公众号=测试公众号", "作者=作者甲", "发布时间=2026-12-28 10:00",
+                         "图片 7 张", "候选 2", "已过滤 5", "#3/rank1", "#1/rank2"):
+            assert expected in prompt, expected
+        for rule in ("若保留的关键图", "vision_analyze", "单篇通常不超过 2 次 vision",
+                     "不要用 delegate_task/子代理批量", "不要直接对远程 URL 调用", "不要对分类为 skipped",
+                     "不要臆造", "不要删除关键图片", "不要局限于候选清单", "优先保留并写明来源与图注"):
+            assert rule in prompt, rule
+        assert '"md_path":"Markdown 绝对路径或空"' in prompt and "status=done/reused 时" in prompt
+
+        tasks = await fetch_tasks(orch, 1)
+        assert tasks[0]["status"] == "done" and tasks[0]["title"] == "微信归档", dict(tasks[0])
+        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
+        assert len(transport.sent_documents) == 1
+        assert "微信归档" in json.dumps(transport.latest_payload(transport.result_card_id()), ensure_ascii=False)
+        log_text = Path(tasks[0]["log_path"]).read_text(encoding="utf-8")
+        assert "prefetch=ok" in log_text and "微信预取标题" not in log_text
+        await orch.stop()
+    print("PASS: WeChat prefetch writes metadata/body/images material and injects prompt+vision rules")
+
+
+async def test_wechat_prefetch_fallbacks():
+    success_html = _wechat_success_html()
+    verify_shell = (
+        "<html><head><title></title></head><body>"
+        "<script>window.PAGE_MID='mmbizwap:secitptpage/verify.html';</script>"
+        "<div>环境异常，完成验证后即可继续访问</div></body></html>"
+    )
+    short_html = (
+        '<html><head><meta property="og:title" content="太短" /><meta name="author" content="甲" />'
+        '<script>var nickname = htmlDecode("号"); var createTime = \'2026-12-28 10:00\';</script></head><body>'
+        '<div id="js_content"><p>太短了</p></div></body></html>'
+    )
+    no_title_html = success_html.replace('property="og:title" content="微信预取标题"', 'property="og:title" content=""')
+    no_title_html = no_title_html.replace('<h1 id="activity-name">微信预取标题</h1>', '<h1 id="activity-name"></h1>')
+    cases = [
+        ("verify_shell", WECHAT_URL, verify_shell, {}, {}, 1),
+        ("timeout", WECHAT_URL, success_html, {"sleep": 3.0}, {"wechat_prefetch_timeout_seconds": 0.1}, 1),
+        ("curl_failed", WECHAT_URL, success_html, {"exit_code": 22}, {}, 1),
+        ("http_500", WECHAT_URL, success_html, {"status": "500"}, {}, 1),
+        ("body_too_short", WECHAT_URL, short_html, {}, {}, 1),
+        ("abnormal_data", WECHAT_URL, b"\x00\xff\xfe\x01not-html" * 20, {}, {}, 1),
+        ("missing_title", WECHAT_URL, no_title_html, {}, {}, 1),
+        ("non_wechat", "https://example.com/not-wechat", success_html, {}, {}, 0),
+        ("disabled", WECHAT_URL, success_html, {}, {"wechat_prefetch_enabled": False}, 0),
+    ]
+    for name, url, content, curl_kwargs, settings, expected_calls in cases:
+        with tempdir() as tmp:
+            fixture = _wechat_fixture(tmp, f"{name}.html", content)
+            prompts = []
+
+            async def runner(task, prompt, _tmp=tmp, _prompts=prompts):
+                _prompts.append(prompt)
+                md, html = make_files(_tmp, f"fallback-{task['id']}")
+                return {"returncode": 0, "stdout": success_output("done", "回退完成", md, html), "stderr": ""}
+
+            with fake_wechat_curl(tmp, fixture, **curl_kwargs) as calls:
+                orch, transport = await bound_orchestrator(
+                    tmp, runner=runner, max_parallel=1, **settings)
+                await orch.pre_dispatch(make_event(f"归档 {url}", message_id=f"m-wx-{name}"), FakeGateway())
+                await wait_closed(orch, 1, timeout=8)
+                await transport.wait_documents(1)
+                call_lines = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+                assert len(call_lines) == expected_calls, (name, call_lines)
+                assert not (tmp / "data" / "prefetch" / "task-1-attempt-1").exists(), name
+            assert len(prompts) == 1, name
+            task = (await fetch_tasks(orch, 1))[0]
+            assert task["status"] == "done" and task["title"] == "回退完成", (name, dict(task))
+            assert "预取素材" not in prompts[0] and "vision_analyze" not in prompts[0], name
+            assert ("material.json" not in prompts[0] and "尚未预取" not in prompts[0]), name
+            assert prompts[0] == multitask.build_worker_prompt(
+                {"id": task["id"], "url": task["url"], "text": task["text"]}), name
+            assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2, name
+            assert len(transport.sent_documents) == 1, name
+            result_text = json.dumps(transport.latest_payload(transport.result_card_id()), ensure_ascii=False)
+            assert "回退完成" in result_text, name
+            log_text = Path(task["log_path"]).read_text(encoding="utf-8")
+            if expected_calls:
+                assert "prefetch=fallback" in log_text, (name, log_text[:200])
+            else:
+                assert "prefetch=" not in log_text, name
+            await orch.stop()
+    print("PASS: WeChat prefetch failure/non-WeChat/timeout/short/abnormal fall back to unchanged worker path")
+
+
+async def test_wechat_prefetch_fast_reuse_priority():
+    with tempdir() as tmp:
+        fixture = _wechat_fixture(tmp, "wx-fast.html", _wechat_success_html())
+        md, html = make_archive(tmp, "wx-fast", source=WECHAT_URL, title="微信旧档", summary="旧档摘要")
+        install_fast_reuse_scripts(tmp, {"find": {WECHAT_URL: {
+            "status": "found", "matches": [str(md)], "unreadable": 0}}})
+        calls_made = []
+
+        async def runner(task, prompt):
+            calls_made.append(task["id"])
+            raise AssertionError("fast reuse hit must not start a worker or prefetch")
+
+        with fake_wechat_curl(tmp, fixture) as calls:
+            orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1)
+            await orch.pre_dispatch(make_event(f"归档 {WECHAT_URL}", message_id="m-wx-fast"), FakeGateway())
+            await wait_closed(orch, 1)
+            await transport.wait_documents(1)
+            assert not calls.exists(), "fast-reuse hit must not call curl"
+        task = (await fetch_tasks(orch, 1))[0]
+        assert task["status"] == "reused" and task["title"] == "微信旧档", dict(task)
+        assert calls_made == [] and len(transport.create_calls) == 2
+        prefetch_root = tmp / "data" / "prefetch"
+        assert not prefetch_root.exists() or list(prefetch_root.iterdir()) == []
+        await orch.stop()
+    print("PASS: fast-reuse hit takes priority over WeChat prefetch (0 curl / 0 worker)")
+
+
+async def test_wechat_prompt_rules_and_parser_edges():
+    task = {"id": 7, "url": WECHAT_URL, "text": "归档这个"}
+    base = multitask.build_worker_prompt(task)
+    assert "预取素材" not in base and "vision_analyze" not in base
+    failed = multitask.build_worker_prompt(task, prefetch={"ok": False, "reason": "timeout"})
+    assert failed == base
+    prefetch = {
+        "ok": True, "material_md": "/tmp/m.md", "material_json": "/tmp/m.json", "body_path": "/tmp/b.txt",
+        "title": "标题", "author": "作者", "account": "公众号", "publish_time": "2026-12-28 10:00",
+        "body_len": 1200, "vision_candidates": [], "image_summary": {"total": 1, "candidates": 0, "skipped": 1},
+    }
+    prompt = multitask.build_worker_prompt(task, prefetch=prefetch)
+    assert "无高置信候选" in prompt and "正文/图注已足够理解时可不调用 vision" in prompt
+    assert "若保留的关键图" in prompt and "不要对分类为 skipped" in prompt
+    assert "单篇通常不超过 2 次 vision" in prompt and "不要直接对远程 URL 调用" in prompt
+    assert base.split("要求：\n", 1)[1] in prompt
+
+    wp = multitask.wechat_prefetch
+    assert wp.is_wechat_url(WECHAT_URL) and wp.is_wechat_url("http://mp.weixin.qq.com/s/x")
+    assert not wp.is_wechat_url("https://example.com/x") and not wp.is_wechat_url("ftp://mp.weixin.qq.com/s/x")
+    encoded = (
+        "<html><head><meta property='og:title' content='卡片标题' /><meta name='author' content='' />"
+        "<script>var nickname = htmlDecode('卡片号'); var ct = '1798423200';</script></head><body>"
+        "<div id='js_content'></div><script>var content_noencode: '"
+        "<p>第一段内容，包含足够长度的卡片正文用于解码，并说明这是一张知识卡片正文。</p>"
+        "<p>第二段内容，继续说明卡片信息，确保去空白后的正文长度超过内容卡片的最小阈值。</p>"
+        "';</script></body></html>"
+    )
+    # content_noencode is normally assigned as a JS property; mirror the real recipe's key form.
+    encoded = encoded.replace("var content_noencode: '", "content_noencode: '")
+    parsed = wp.parse_wechat_html(encoded, WECHAT_URL)
+    assert parsed["extraction_mode"] == "content_noencode"
+    assert parsed["body"].startswith("第一段内容") and "第二段内容" in parsed["body"]
+    assert parsed["publish_time"] == "2026-12-28 10:00" and parsed["account"] == "卡片号"
+    for raw in ("", "<html><body>环境异常，完成验证后即可继续访问</body></html>", "<html><body>nothing</body></html>"):
+        try:
+            wp.parse_wechat_html(raw, WECHAT_URL)
+        except wp.WechatPrefetchError as exc:
+            assert exc.reason in {"empty_html", "verify_shell", "missing_js_content", "body_too_short", "missing_title"}
+        else:
+            raise AssertionError("invalid payload must fail")
+    print("PASS: prompt vision rules, no-prefetch fallback prompt identical, content_noencode and parser edges")
+
+
+async def test_wechat_prefetch_retention_prune():
+    with tempdir() as tmp:
+        orch = make_orchestrator(tmp, history_retention_days=1.0)
+        orch._ensure_db()
+        orch.prefetch_dir.mkdir(parents=True, exist_ok=True)
+        old = orch.prefetch_dir / "task-1-attempt-1"
+        new = orch.prefetch_dir / "task-2-attempt-1"
+        for folder in (old, new):
+            folder.mkdir(mode=0o700)
+            (folder / "material.json").write_text("{}", encoding="utf-8")
+        stale = time.time() - 3 * 86400
+        os.utime(old, (stale, stale))
+        orch._prune_history_sync()
+        assert not old.exists() and new.exists()
+    print("PASS: old prefetch material directories are pruned with history retention")
+
+
 async def main():
     await test_helpers()
     await test_interception_guards()
@@ -1516,6 +1844,11 @@ async def main():
     await test_fast_reuse_hit_without_worker()
     await test_fast_reuse_fallback_cases()
     await test_fast_reuse_concurrent_dedupe()
+    await test_wechat_prefetch_success_and_material()
+    await test_wechat_prefetch_fallbacks()
+    await test_wechat_prefetch_fast_reuse_priority()
+    await test_wechat_prompt_rules_and_parser_edges()
+    await test_wechat_prefetch_retention_prune()
     await test_insert_while_running_and_grace_boundary()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()

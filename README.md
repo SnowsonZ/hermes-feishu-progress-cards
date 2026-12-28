@@ -19,6 +19,6 @@ Install from GitHub with `hermes -p my-profile plugins install SnowsonZ/hermes-f
 
 ## Data and compatibility
 
-This plugin wraps the official Feishu adapter in the selected Hermes profile. It sends model progress, selected tool summaries, and the final reply as cards to the same Feishu/Lark conversation. URL, path, and command previews are redacted before sending. It uses the existing Feishu application's CardKit and messaging connection, stores no card history of its own, and adds no telemetry. It relies on private methods of the official adapter to send cards, so rerun the compatibility check after upgrading Hermes or Feishu.
+This plugin wraps the official Feishu adapter in the selected Hermes profile. It sends model progress, selected tool summaries, and the final reply as cards to the same Feishu/Lark conversation. URL, path, and command previews are redacted before sending. It uses the existing Feishu application's CardKit and messaging connection, stores no card history of its own, and adds no telemetry. For multi-link archive tasks, complete existing archives are reused without a worker, and new `mp.weixin.qq.com` links get one bounded deterministic curl snapshot (metadata, body, image candidates) injected into the worker prompt with vision rules; any prefetch failure falls back to the original worker path. It relies on private methods of the official adapter to send cards, so rerun the compatibility check after upgrading Hermes or Feishu.
 
 License: [MIT](LICENSE).
