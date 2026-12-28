@@ -1454,10 +1454,11 @@ class Orchestrator:
         lines = [
             f"Scribe 归档结果：共 {snapshot['total']} 项，完成 {counts['done']}，复用旧档 {counts['reused']}，失败 {counts['failed']}。"
         ]
+        show_index = len(snapshot["tasks"]) > 1
         for task in snapshot["tasks"]:
             label = {"done": "已完成", "reused": "复用旧档", "failed": "失败"}.get(task["status"], task["status"])
             title = task["title"] or task["url"] or "（无标题）"
-            line = f"{task['index']}. [{label}] {title}"
+            line = f"{task['index']}. [{label}] {title}" if show_index else f"[{label}] {title}"
             if task["status"] == "failed":
                 line += f" — {task['error'] or '未知错误'}"
             elif task["md_path"]:

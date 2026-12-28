@@ -379,7 +379,7 @@ def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
     return build(history_rows, total_steps)
 
 
-def _result_row(task, summary_limit, path_limit):
+def _result_row(task, summary_limit, path_limit, *, show_index=True):
     index = task.get("index", 0)
     status = task.get("status", "queued")
     label = BATCH_TASK_LABELS.get(status, status)
@@ -387,7 +387,8 @@ def _result_row(task, summary_limit, path_limit):
     raw_url = task.get("url") or ""
     url = line_text(str(raw_url), 96) if raw_url else ""
     heading = safe_markdown(line_text(title or url or "（无标题）", 72))
-    lines = [f"**{index}. {label}**  {heading}"]
+    prefix = f"{index}. " if show_index else ""
+    lines = [f"**{prefix}{label}**  {heading}"]
     if url and title and status in {"queued", "running", "failed"} and url not in heading:
         lines.append(f"来源：{url}")
     if status in {"done", "reused"}:
@@ -419,6 +420,7 @@ def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
     """Clean result card: no global totals, attachment summary or status tag in the header."""
     _, counts = _batch_counts(snapshot)
     tasks = snapshot.get("tasks", [])
+    show_index = len(tasks) > 1
     footer_elements = []
     if counts["queued"] or counts["running"]:
         footer_elements.append(markdown(None, "仍有任务执行中；完成前不会发送最终结果卡片。"))
@@ -430,12 +432,12 @@ def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
             elements = [markdown(None, "暂无任务结果")]
         return _batch_card(display_name, elements)
 
-    detail_rows = [_result_row(task, summary_limit, path_limit) for task in tasks]
+    detail_rows = [_result_row(task, summary_limit, path_limit, show_index=show_index) for task in tasks]
     # Fit within Feishu's card limit without losing per-task titles/status/paths.
     for limit in (120, 80, 40, 0):
         if len(json.dumps(build(detail_rows), ensure_ascii=False).encode("utf-8")) <= MAX_RESULT_BYTES:
             break
-        detail_rows = [_result_row(task, limit, 80) for task in tasks]
+        detail_rows = [_result_row(task, limit, 80, show_index=show_index) for task in tasks]
     document = build(detail_rows)
     if len(json.dumps(document, ensure_ascii=False).encode("utf-8")) > MAX_RESULT_BYTES:
         # Extremely large batch: keep every task's title/status/path in compact rows.
@@ -445,7 +447,8 @@ def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
             label_text = BATCH_TASK_LABELS.get(task.get("status", "queued"), task.get("status", ""))
             title = safe_markdown(_task_heading(task, 40))
             tail = task.get("error") if task.get("status") == "failed" else task.get("path")
-            line = f"**{index}. {label_text}** {title}"
+            prefix = f"{index}. " if show_index else ""
+            line = f"**{prefix}{label_text}** {title}"
             if tail:
                 line += f" — {safe_markdown(line_text(str(tail), 50))}"
             compact.append(markdown(None, line))

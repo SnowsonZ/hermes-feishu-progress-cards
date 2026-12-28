@@ -878,7 +878,9 @@ async def test_card_api_retry_and_fallback():
         await wait_until(lambda: len(transport.sent_documents) == 1)
         await wait_closed(orch, 1)
         assert len(transport.sent_texts) == 1
-        assert "共 1 项，完成 1" in transport.sent_texts[0]["content"]
+        fallback_text = transport.sent_texts[0]["content"]
+        assert "共 1 项，完成 1" in fallback_text
+        assert "[已完成]" in fallback_text and "1. [已完成]" not in fallback_text
         assert transport.sent_messages == []
         await orch.stop()
     print("PASS: CardKit outage falls back to one aggregated text receipt; attachments still sent")
@@ -1242,6 +1244,27 @@ async def test_result_card_layout_and_empty_attachments():
     assert "**1. ❌ 失败**" in mixed_text and "错误：worker exit 2" in mixed_text
     assert "**2. ✅ 已完成**" in mixed_text and "附件：发送失败 — upload denied" in mixed_text
     assert "共 2 项" not in mixed_text and "HTML 附件：" not in mixed_text
+    # Single-task result cards omit the list index prefix for done/reused/failed rows.
+    single_cases = [
+        ("done", "✅ 已完成", {"summary": "摘要", "path": "/vault/done.md", "html_path": "/done.html",
+                               "html_state": "sent"}, ["附件：已发送 done.html"], []),
+        ("reused", "♻️ 复用旧档", {"summary": "旧档摘要", "path": "/vault/old.md", "html_path": "/old.html",
+                                   "html_state": "duplicate"}, ["附件：同源复用，不重复发送"], []),
+        ("failed", "❌ 失败", {"error": "worker exit 2"}, ["错误：worker exit 2"], []),
+    ]
+    for status, label, extra, present, absent in single_cases:
+        task = {"index": 1, "status": status, "title": f"单任务-{status}",
+                "url": f"https://example.com/{status}", "error": "", **extra}
+        single = cards.batch_result_card({"batch_id": 1, "elapsed": 3, "total": 1,
+                                          "tasks": [task], "steps": [], "total_steps": 0})
+        single_text = json.dumps(single, ensure_ascii=False)
+        assert f"**{label}**  单任务-{status}" in single_text, single_text
+        assert "**1. " not in single_text and "1. " not in single_text
+        for expected in present:
+            assert expected in single_text, expected
+        for unexpected in absent:
+            assert unexpected not in single_text, unexpected
+        assert "共 1 项" not in single_text and "HTML 附件：" not in single_text
     # Empty snapshot still yields a valid non-empty card; single-turn result header is clean too.
     empty = cards.batch_result_card({"tasks": []})
     assert "暂无任务结果" in json.dumps(empty, ensure_ascii=False)
@@ -1252,6 +1275,8 @@ async def test_result_card_layout_and_empty_attachments():
     small = {"batch_id": 1, "elapsed": 5, "total": 2, "tasks": tasks[:2], "steps": [], "total_steps": 0}
     small_body = cards.batch_result_card(small)["body"]["elements"]
     assert len(small_body) == 2, len(small_body)
+    small_text = json.dumps(cards.batch_result_card(small), ensure_ascii=False)
+    assert "**1. ✅ 已完成**  title-1" in small_text and "**2. ✅ 已完成**  title-2" in small_text
     print("PASS: result card has no global summary/status tag; per-task rows, errors and attachments stay")
 
 
