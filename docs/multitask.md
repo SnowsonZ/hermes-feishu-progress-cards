@@ -71,12 +71,13 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
   仍并入，静默期结束切换为 `closing`（此后到达的新链接开启新批次并在旧批结果卡后生成自己的
   一对卡片）；同一 message_id 重放只走幂等去重，不取消已排期的 finalize。
 - **聚合进度卡（与单轮卡同一形状）**：批次进度卡沿用单轮 `process_card` 的 CardKit 结构：
-  头部状态标签（执行中/已完成/未完成等 `STATUS` 语义）、`elapsed` 用时行、`latest` 最新进度行、
-  默认折叠的 `history_panel`（标题 `N 步`，保留 `RECENT_STEPS=40` 步与 `PROGRESS_ROW_BYTES=27_000`
-  字节边界及“有 N 步超出卡片展示范围”提示）。多任务进度直接并入同一张卡：`latest` 显示批次
-  总览（执行中 x/y · 共 N 项 · 完成/复用旧档/失败/排队/处理中计数），新增 `tasks` 区显示每个
-  task 的状态（排队中/处理中/已完成/复用旧档/失败，失败带错误、完成带归档路径，URL 只显示
-  一次），任务生命周期事件写入 `task_events` 作为折叠历史步骤。每批只创建 1 张这样的进度卡
+  头部状态标签（执行中/已完成/未完成等 `STATUS` 语义）、顶部 `summary` 行、默认折叠的
+  `history_panel`（标题 `N 步`，保留 `RECENT_STEPS=40` 步与 `PROGRESS_ROW_BYTES=27_000`
+  字节边界及“有 N 步超出卡片展示范围”提示）。顶部 `summary` 行极简：先 `elapsed`（`time_outlined`
+  图标 + 用时），后面紧接 `progress_count`（`check_outlined` 图标 + `已完成任务数/总任务数`，
+  分子=done+reused，失败不计入；状态标签仍按原逻辑表达执行中/已完成/未完成）。`tasks` 区保持
+  每个 task 的状态（排队中/处理中/已完成/复用旧档/失败，失败带错误、完成带归档路径，URL 只
+  显示一次），任务生命周期事件写入 `task_events` 作为折叠历史步骤。每批只创建 1 张这样的进度卡
   （同一 card_id 经 `mt_update_card` 原地更新，sequence 单调、快照哈希去重、0.4s 防抖），
   绝不另建旧单轮进度卡。
 - **聚合结果卡**：finalize 时创建并发送一次，汇总所有任务：计数（完成/复用旧档/失败/总数）、

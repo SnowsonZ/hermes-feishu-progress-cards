@@ -280,18 +280,28 @@ async def test_concurrent_batch_and_cards():
         assert len(transport.sent_documents) == 5
         final_progress = transport.cards[progress_card]["updates"][-1][1]
         fp_text = json.dumps(final_progress, ensure_ascii=False)
-        assert "共 5 项" in fp_text
+        assert "共 5 项" not in fp_text  # old long latest summary line is gone
         # Same shape as the old single-turn progress card + integrated batch/task sections.
         assert final_progress["header"]["text_tag_list"][0]["text"]["content"] == "已完成"
         assert final_progress["header"]["template"] == "green"
         body_elements = final_progress["body"]["elements"][0]["columns"][0]["elements"]
-        assert [e.get("element_id") for e in body_elements] == ["elapsed", "latest", "tasks", "history_panel"], body_elements
-        assert body_elements[0]["text_size"] == "notation" and body_elements[0]["icon"]["token"] == "time_outlined"
-        panel = body_elements[3]
+        assert [e.get("element_id") for e in body_elements] == ["summary", "tasks", "history_panel"], body_elements
+        summary = body_elements[0]
+        assert summary["tag"] == "column_set"
+        cols = summary["columns"]
+        assert len(cols) == 2
+        elapsed = cols[0]["elements"][0]
+        count = cols[1]["elements"][0]
+        assert elapsed["element_id"] == "elapsed" and elapsed["icon"]["token"] == "time_outlined"
+        assert elapsed["text_size"] == "notation" and elapsed["content"].endswith("秒")
+        assert count["element_id"] == "progress_count" and count["content"] == "5/5"
+        assert count["icon"] == {"tag": "standard_icon", "token": "check_outlined", "color": "grey"}
+        assert count["text_size"] == "notation"
+        panel = body_elements[2]
         assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
         header_title = panel["header"]["title"]["content"]
         assert header_title.endswith(" 步") and int(header_title.split()[0]) >= 15, header_title
-        assert len(body_elements[2]["columns"][0]["elements"]) == 5  # one progress row per task
+        assert len(body_elements[1]["columns"][0]["elements"]) == 5  # one progress row per task
         result_payload = transport.cards[result_card]["updates"][-1][1]
         text = json.dumps(result_payload, ensure_ascii=False)
         assert "共 5 项" in text and "完成 5" in text and "失败 0" in text, text
@@ -544,6 +554,83 @@ async def test_card_uuid_survives_db_reset_without_feishu_collision():
     print("PASS: resetting SQLite and reusing batch id does not collide with Feishu card uuid dedupe")
 
 
+def _progress_count_from_card(payload):
+    body = payload["body"]["elements"][0]["columns"][0]["elements"]
+    summary = body[0]
+    assert summary["element_id"] == "summary"
+    elapsed = summary["columns"][0]["elements"][0]
+    count = summary["columns"][1]["elements"][0]
+    assert elapsed["element_id"] == "elapsed" and elapsed["icon"]["token"] == "time_outlined"
+    assert count["element_id"] == "progress_count"
+    assert count["icon"] == {"tag": "standard_icon", "token": "check_outlined", "color": "grey"}
+    return count["content"]
+
+
+async def test_progress_count_semantics_and_live_updates():
+    # Direct semantics: numerator = done + reused; failed excluded; denominator = all tasks.
+    base = {"elapsed": 9.0, "total": 5, "steps": [], "total_steps": 0}
+    cases = [
+        ({"running": 2, "done": 1, "reused": 1, "failed": 0, "queued": 1}, "执行中", "2/5", "wathet"),
+        ({"running": 0, "queued": 0, "done": 2, "reused": 1, "failed": 1}, None, None, None),
+        ({"running": 0, "queued": 0, "done": 3, "reused": 2, "failed": 0}, "已完成", "5/5", "green"),
+    ]
+    # status for failed terminal is 未完成/red; build explicit snapshot
+    tasks = [
+        {"index": 1, "status": "running", "url": "https://example.com/1"},
+        {"index": 2, "status": "done", "title": "a"},
+        {"index": 3, "status": "reused", "title": "b"},
+        {"index": 4, "status": "failed", "title": "c", "error": "e"},
+        {"index": 5, "status": "queued", "url": "https://example.com/5"},
+    ]
+    card = cards.batch_progress_card({**base, "tasks": tasks}, display_name="Scribe")
+    assert _progress_count_from_card(card) == "2/5"
+    assert card["header"]["text_tag_list"][0]["text"]["content"] == "执行中"
+    tasks_failed = [{"index": 1, "status": "done", "title": "a"}, {"index": 2, "status": "reused", "title": "b"},
+                    {"index": 3, "status": "failed", "title": "c", "error": "e"},
+                    {"index": 4, "status": "done", "title": "d"}, {"index": 5, "status": "failed", "title": "e", "error": "e"}]
+    failed_card = cards.batch_progress_card({**base, "tasks": tasks_failed}, display_name="Scribe")
+    assert _progress_count_from_card(failed_card) == "3/5"  # done+reused=3, failures excluded
+    assert failed_card["header"]["text_tag_list"][0]["text"]["content"] == "未完成"
+    assert failed_card["header"]["template"] == "red"
+
+    # Live progression through the orchestrator: updates the same card with 0/3 -> ... -> 2/3.
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        transport = FakeTransport()
+        async def runner(task, prompt):
+            if "fail" in task["url"]:
+                await asyncio.sleep(0.03)
+                return {"returncode": 2, "stdout": "", "stderr": "boom"}
+            await asyncio.sleep(0.08 if "slow" in task["url"] else 0.03)
+            md, html = make_files(tmp, f"pc-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", f"任务{task['id']}", md, html), "stderr": ""}
+        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=3, max_retries=0)
+        await orch.bind_adapter(transport)
+        gw = FakeGateway()
+        for i, url in enumerate(["https://example.com/slow-ok", "https://example.com/fail", "https://example.com/ok"]):
+            await orch.pre_dispatch(make_event(f"归档 {url}", message_id=f"pc-{i}"), gw)
+        await wait_closed(orch, 1)
+        await wait_until(lambda: len(transport.sent_documents) == 2)
+        assert len(transport.create_calls) == 2
+        progress_card = next(cid for cid, p in transport.create_calls
+                             if '"element_id": "tasks"' in json.dumps(p, ensure_ascii=False))
+        assert transport.cards[progress_card]["messages"] == 1
+        payloads = [transport.cards[progress_card]["initial"]] + [p for _, p in transport.cards[progress_card]["updates"]]
+        counts = [_progress_count_from_card(p) for p in payloads]
+        assert counts[-1] == "2/3", counts
+        assert len(set(counts)) >= 2 and all(c in {"0/3", "1/3", "2/3"} for c in counts), counts
+        # old long summary absent in every update; layout order remains summary/tasks/history_panel
+        for payload in payloads:
+            body = payload["body"]["elements"][0]["columns"][0]["elements"]
+            assert [e.get("element_id") for e in body] == ["summary", "tasks", "history_panel"]
+            assert "共 3 项" not in json.dumps(payload, ensure_ascii=False)
+        final = payloads[-1]
+        assert final["header"]["text_tag_list"][0]["text"]["content"] == "未完成"
+        assert len(transport.sent_messages) == 2
+        await orch.stop()
+    print("PASS: progress card minimal count semantics/icon/live updates; failed excluded from numerator")
+
+
 async def test_default_parallel_six():
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
@@ -601,15 +688,22 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
     assert card["header"] == cards.native_header("running", "Scribe")
     assert card["header"]["text_tag_list"][0]["text"]["content"] == "执行中"
     body = card["body"]["elements"][0]["columns"][0]["elements"]
-    assert [e.get("element_id") for e in body] == ["elapsed", "latest", "tasks", "history_panel"]
-    assert body[0]["content"] == "1 分 5 秒" and body[0]["text_size"] == "notation"
-    panel = body[3]
+    assert [e.get("element_id") for e in body] == ["summary", "tasks", "history_panel"]
+    cols = body[0]["columns"]
+    elapsed, count = cols[0]["elements"][0], cols[1]["elements"][0]
+    assert elapsed["content"] == "1 分 5 秒" and elapsed["text_size"] == "notation"
+    assert elapsed["icon"]["token"] == "time_outlined"
+    assert count["content"] == "1/4" and count["element_id"] == "progress_count"
+    assert count["icon"]["token"] == "check_outlined" and count["text_size"] == "notation"
+    summary_text = json.dumps(body[0], ensure_ascii=False)
+    assert "共 4 项" not in summary_text and "排队" not in summary_text and "执行中" not in summary_text
+    panel = body[2]
     assert panel["expanded"] is False and panel["header"]["title"]["content"] == "45 步"
     panel_text = json.dumps(panel["elements"], ensure_ascii=False)
     assert "超出卡片展示范围" in panel_text
     card_text = json.dumps(card, ensure_ascii=False)
     assert len(json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode()) <= cards.PROGRESS_ROW_BYTES
-    task_rows = body[2]["columns"][0]["elements"]
+    task_rows = body[1]["columns"][0]["elements"]
     task_row_texts = [json.dumps(row, ensure_ascii=False).replace("&amp;", "&") for row in task_rows]
     for idx, url in ((0, "https://x.com/real3720/status/2137171320094003424?2A=abc&s=20"),
                      (1, "https://x.com/satyanadella/status/2137211713187713495?WB=x"),
@@ -760,7 +854,7 @@ async def test_partial_failure_retry_and_attachments():
         header = json.dumps(progress_payload["header"], ensure_ascii=False)
         assert "未完成" in header, header
         assert progress_payload["header"]["template"] == "red"
-        assert "失败 1" in json.dumps(progress_payload, ensure_ascii=False)
+        assert _progress_count_from_card(progress_payload) == "3/4"  # done 2 + reused 1; failure excluded
         # One progress card + one result card only.
         assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
         await orch.stop()
@@ -858,7 +952,8 @@ async def test_restart_recovery_and_card_idempotency():
         await wait_until(lambda: len(transport.sent_documents) == 2)
         assert len(invocations) == 2
         # No second progress card or duplicate progress/result messages after restart.
-        assert len([c for c in transport.create_calls[:progress_card_count] if "共" in json.dumps(c[1], ensure_ascii=False)]) >= 1
+        assert len([c for c in transport.create_calls[:progress_card_count]
+                    if '"element_id": "tasks"' in json.dumps(c[1], ensure_ascii=False)]) >= 1
         assert len(transport.sent_messages) == 2, transport.sent_messages
         assert len(transport.create_calls) == 2, transport.create_calls
         with sqlite3.connect(orch2.db_path) as conn:
@@ -1083,6 +1178,7 @@ async def main():
     await test_single_message_five_links_candidate_and_card_count()
     await test_mixed_multi_target_single_message()
     await test_card_uuid_survives_db_reset_without_feishu_collision()
+    await test_progress_count_semantics_and_live_updates()
     await test_insert_while_running_and_grace_boundary()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()

@@ -316,16 +316,22 @@ def _overview_line(snapshot, counts, *, include_elapsed=True):
     return " · ".join(parts)
 
 
-def _progress_latest_line(snapshot, counts, total):
-    finished = counts["done"] + counts["reused"] + counts["failed"]
-    active = counts["queued"] + counts["running"]
-    if active:
-        head = f"**执行中 {finished}/{total}**"
-    elif counts["failed"]:
-        head = f"**未完成 {finished}/{total}**"
-    else:
-        head = f"**已完成 {total} 项**"
-    return f"{head} · {_overview_line(snapshot, counts, include_elapsed=False)}"
+def _progress_count_text(counts, total):
+    """Completed task count: done + reused; failed tasks are excluded from the numerator."""
+    return f"{counts['done'] + counts['reused']}/{total}"
+
+
+def _progress_summary_row(elapsed, count):
+    """Single top line: elapsed duration first, then the minimal completed/total count."""
+    return {
+        "tag": "column_set",
+        "element_id": "summary",
+        "columns": [
+            {"tag": "column", "width": "auto", "vertical_spacing": "4px", "elements": [elapsed]},
+            {"tag": "column", "width": "auto", "vertical_spacing": "4px", "elements": [count]},
+        ],
+        "padding": "0px",
+    }
 
 
 def _progress_row(task):
@@ -364,18 +370,18 @@ def _batch_progress_size(document):
 def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
     """Progress card with the same CardKit shape as the single-turn card.
 
-    Header status tag, elapsed row, latest row and collapsed history panel keep the existing
-    ``process_card`` semantics/ids; the batch overview and per-task rows are integrated into the
-    same card, and history keeps the old 40-step / 27 KB bounds.
+    Header status tag, elapsed duration and collapsed history panel keep the existing
+    ``process_card`` semantics/ids; the top line shows elapsed followed by the minimal
+    completed/total task count (check_outlined icon), the per-task rows stay in ``tasks``,
+    and history keeps the old 40-step / 27 KB bounds.
     """
     total, counts = _batch_counts(snapshot)
     status = _batch_status(counts)
     elapsed = markdown("elapsed", _duration_text(snapshot.get("elapsed", 0)), icon="time_outlined")
     elapsed["text_size"] = "notation"
-    latest = column_set(
-        [markdown(None, _progress_latest_line(snapshot, counts, total), icon="chat_outlined")],
-        element_id="latest", padding="0px",
-    )
+    progress_count = markdown("progress_count", _progress_count_text(counts, total), icon="check_outlined")
+    progress_count["text_size"] = "notation"
+    summary_row = _progress_summary_row(elapsed, progress_count)
     tasks = snapshot.get("tasks", [])
     shown_tasks = tasks[:30]
     task_rows = [_progress_row(task) for task in shown_tasks]
@@ -400,7 +406,7 @@ def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
             "header": _history_header(panel_total),
             "elements": history_rows or [markdown(None, BATCH_PROGRESS_FALLBACK)],
         }
-        details = column_set([elapsed, latest, task_section, panel], padding="12px 16px 12px 16px")
+        details = column_set([summary_row, task_section, panel], padding="12px 16px 12px 16px")
         return _batch_progress_document(snapshot, display_name=display_name, status=status, elements=details)
 
     # History panel: keep the newest rows that fit the old 27 KB budget and report omitted steps.
