@@ -130,6 +130,16 @@ async def exercise():
     # Offline test skips connect(); warm cardkit here before the timed progress-update fixture.
     import lark_oapi.api.cardkit.v1  # noqa: F401
     source = adapter.build_source(chat_id="smoke-dm", chat_type="dm", user_id="offline-user")
+    from hermes_cli.lifecycle import ainvoke_hook, has_hook
+
+    assert has_hook("pre_gateway_dispatch")
+    hook_results = await ainvoke_hook(
+        "pre_gateway_dispatch",
+        event=MessageEvent(text="普通聊天", source=source, message_id="hook-0"),
+        gateway=SimpleNamespace(),
+    )
+    assert not [r for r in hook_results if isinstance(r, dict)], hook_results
+    print("PASS: pre_gateway_dispatch hook registered and fails open for non-link messages")
     await adapter._process_message_in_task(
         MessageEvent(text="归档这篇文章", source=source, message_id="incoming-1"), "smoke-session")
 
@@ -229,6 +239,16 @@ async def exercise():
             assert [item[1] for item in transport if item[0] == "send_message"] == ["interactive"]
     result_failure = None
     print("PASS: final timeout remains unconfirmed; fallback status matches actual delivery")
+
+    transport.clear()
+    aggregate_card_id = await adapter.mt_create_card({"schema": "2.0", "body": {"elements": []}})
+    assert aggregate_card_id == "entity-1", transport
+    assert await adapter.mt_update_card(aggregate_card_id, 31, {"schema": "2.0", "body": {"elements": []}}) is True
+    aggregate_sent = await adapter.mt_send_card(
+        "smoke-dm", aggregate_card_id, metadata=None, uuid_value="aggregate-card-uuid")
+    assert aggregate_sent.success and aggregate_sent.message_id, transport
+    assert transport[-1][0] == "send_message" and transport[-1][1] == "interactive"
+    print("PASS: aggregate card transport create/update/send reuses the official adapter")
 
     transport.clear()
     reject_cardkit = True

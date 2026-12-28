@@ -1,17 +1,78 @@
 name: scribe-feishu-cards
 label: Scribe Feishu Cards
-version: 0.1.15
+version: 0.2.0
 requires_hermes: ">=1.0.0"
-description: Render one updating progress card and one final result card in Feishu or Lark direct messages.
+description: Render one updating progress card and one final result card in Feishu or Lark direct messages, and aggregate multi-link archive tasks into one progress card and one result card.
 python_dependencies:
   - "lark-oapi>=1.7.5,<2"
 provides_hooks:
   - on_interim_message
   - on_tool_start
   - post_tool_call
+  - pre_gateway_dispatch
 config_schema:
   display_name:
     type: str
     default: Scribe
     label: Card title
     description: Name shown on progress and result cards, up to 40 characters.
+  enabled:
+    type: bool
+    default: true
+    label: Enable multi-task batching
+    description: Intercept Feishu DM link messages into isolated archive tasks with aggregated cards.
+  intercept_scope:
+    type: str
+    default: dm
+    label: Intercept scope
+    description: Message scope for multi-task interception (dm or all).
+  max_parallel:
+    type: int
+    default: 2
+    label: Parallel workers
+    description: Maximum number of isolated archive workers running at the same time.
+  max_retries:
+    type: int
+    default: 1
+    label: Retries per task
+    description: Retry a failed worker up to this many extra times before marking the task failed.
+  worker_timeout_seconds:
+    type: float
+    default: 600
+    label: Worker timeout (seconds)
+    description: Kill and retry a task worker that exceeds this timeout.
+  retry_backoff_seconds:
+    type: float
+    default: 2
+    label: Retry backoff (seconds)
+    description: Base delay for task retries and Feishu API retries.
+  finalize_grace_seconds:
+    type: float
+    default: 2
+    label: Batch finalize grace (seconds)
+    description: Wait this long after the last task finishes before sending the single result card.
+  card_update_interval_seconds:
+    type: float
+    default: 0.4
+    label: Card update debounce (seconds)
+    description: Coalesce progress-card edits within this interval.
+  card_api_retries:
+    type: int
+    default: 3
+    label: Card API retries
+    description: Attempts for Feishu card create/update/send calls.
+  attachment_retries:
+    type: int
+    default: 2
+    label: Attachment retries
+    description: Extra attempts for HTML attachment delivery after a failure.
+  worker_bin:
+    type: str
+    default: ""
+    label: Worker binary
+    description: Hermes executable for isolated one-shot tasks (empty auto-detects).
+  worker_profile:
+    type: str
+    default: ""
+    label: Worker profile
+    description: Hermes profile for isolated workers (empty uses this plugin's profile).

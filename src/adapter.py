@@ -60,7 +60,7 @@ class ActiveCard:
     result_card_rejected: bool = False
 
 
-def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME, active=None):
+def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME, active=None, multitask=None):
     # Registration owns this map so hooks re-registered by a forced plugin reload keep
     # updating the card held by the adapter that is still live in the gateway.
     active = {} if active is None else active
@@ -110,9 +110,24 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             if connected:
                 with suppress(Exception):
                     await self._run_blocking(_cardkit)
+                if isinstance(multitask, dict):
+                    multitask["adapter"] = self
+                    orchestrator = multitask.get("orchestrator")
+                    if orchestrator is not None:
+                        try:
+                            await orchestrator.bind_adapter(self)
+                        except Exception:
+                            logger.warning("Scribe multitask orchestrator bind failed", exc_info=True)
             return connected
 
         async def disconnect(self):
+            if isinstance(multitask, dict):
+                if multitask.get("adapter") is self:
+                    multitask.pop("adapter", None)
+                orchestrator = multitask.get("orchestrator")
+                if orchestrator is not None:
+                    with suppress(Exception):
+                        orchestrator.unbind_adapter(self)
             for key, state in list(active.items()):
                 if state.adapter is self:
                     active.pop(key)
@@ -121,10 +136,53 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                     state.task.cancel()
             await super().disconnect()
 
+        # ── Aggregated batch-card transport (used by src/multitask.py) ──
+        async def mt_create_card(self, payload):
+            ck = await self._run_blocking(_cardkit)
+            body = ck.CreateCardRequestBody.builder().type("card_json").data(_json(payload)).build()
+            request = ck.CreateCardRequest.builder().request_body(body).build()
+            response = await self._run_blocking(self._client.cardkit.v1.card.create, request)
+            card_id = self._extract_response_field(response, "card_id")
+            if not card_id:
+                raise RuntimeError(
+                    f"aggregate card create rejected (code={getattr(response, 'code', None)})"
+                )
+            return str(card_id)
+
+        async def mt_update_card(self, card_id, sequence, payload):
+            ck = await self._run_blocking(_cardkit)
+            card = ck.Card.builder().type("card_json").data(_json(payload)).build()
+            body = ck.UpdateCardRequestBody.builder().sequence(sequence).card(card).build()
+            request = ck.UpdateCardRequest.builder().card_id(card_id).request_body(body).build()
+            response = await self._run_blocking(self._client.cardkit.v1.card.update, request)
+            if not self._response_succeeded(response):
+                raise RuntimeError(
+                    f"aggregate card update rejected (code={getattr(response, 'code', None)})"
+                )
+            return True
+
+        async def mt_send_card(self, chat_id, card_id, *, metadata=None, uuid_value=None):
+            response = await self._send_raw_message(
+                chat_id=chat_id, msg_type="interactive",
+                payload=_json({"type": "card", "data": {"card_id": card_id}}),
+                reply_to=None, metadata=metadata, uuid_value=uuid_value,
+            )
+            return self._finalize_send_result(response, "Scribe aggregate card send failed")
+
+        async def mt_send_text(self, chat_id, content, *, metadata=None):
+            return await super().send(chat_id, content, metadata=metadata)
+
+        async def mt_send_document(self, chat_id, file_path, *, metadata=None):
+            return await super().send_document(chat_id, file_path, metadata=metadata)
+
         async def on_processing_start(self, event):
             await super().on_processing_start(event)
             if event.source.chat_type != "dm" or not event.message_id:
                 return
+            if isinstance(multitask, dict):
+                orchestrator = multitask.get("orchestrator")
+                if orchestrator is not None and orchestrator.has_active_batch(event.source.chat_id):
+                    return
             if str(event.text or "").lstrip().startswith(("/", self.typed_command_prefix or "!")):
                 return
             key = event.source.chat_id, event.message_id

@@ -1,0 +1,1340 @@
+"""Persistent multi-task batching for Feishu archive requests.
+
+Every inbound Feishu DM link becomes an independent task. Tasks in one active batch
+share a single progress card (updated in place) and a single aggregated result card.
+Workers run in isolated Hermes one-shot sessions through a bounded process pool; no
+follow-up message can steer a running task.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from .cards import line_text, batch_progress_card, batch_result_card
+
+logger = logging.getLogger(__name__)
+
+URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？）】」』]+")
+TRAILING_PUNCT = ".,;:!?)]}>，。；：！？）】」』\"'"
+X_STATUS_RE = re.compile(
+    r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([^/]+)/status/(\d+)", re.IGNORECASE
+)
+TRACKING_KEYS = {"fbclid", "gclid", "igshid", "mc_cid", "mc_eid", "ref_src", "ref_url"}
+UUID_NAMESPACE = uuid.UUID("7a0d23d6-6f1e-4e5f-9a0b-7a8f4f3c2d11")
+
+TASK_ACTIVE = ("queued", "running")
+TASK_TERMINAL = ("done", "reused", "failed")
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "enabled": True,
+    "intercept_scope": "dm",
+    "max_parallel": 2,
+    "max_retries": 1,
+    "worker_timeout_seconds": 600.0,
+    "retry_backoff_seconds": 2.0,
+    "finalize_grace_seconds": 2.0,
+    "card_update_interval_seconds": 0.4,
+    "card_api_retries": 3,
+    "attachment_retries": 2,
+    "worker_bin": "",
+    "worker_profile": "",
+    "worker_extra_args": (),
+    "worker_cwd": "",
+}
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _platform_value(value: Any) -> str:
+    return str(getattr(value, "value", value) or "").lower()
+
+
+def stable_uuid(*parts: Any) -> str:
+    return str(uuid.uuid5(UUID_NAMESPACE, "|".join(str(part) for part in parts)))
+
+
+def extract_urls(text: str) -> list[str]:
+    urls: list[str] = []
+    for match in URL_RE.findall(text or ""):
+        cleaned = match.rstrip(TRAILING_PUNCT)
+        if cleaned and cleaned not in urls:
+            urls.append(cleaned)
+    return urls
+
+
+def normalize_source_key(url: str) -> str:
+    """Stable identity for duplicate and in-batch dedupe checks."""
+    url = (url or "").strip()
+    x_match = X_STATUS_RE.match(url)
+    if x_match:
+        return f"x:{x_match.group(1).lower()}:{x_match.group(2)}"
+    try:
+        parts = urlsplit(url)
+    except Exception:
+        return url.rstrip("/")
+    query = []
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        lowered = key.lower()
+        if lowered in TRACKING_KEYS or lowered.startswith("utm_"):
+            continue
+        query.append((key, value))
+    query.sort()
+    host = (parts.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit((parts.scheme.lower() or "https", host, path, urlencode(query), ""))
+
+
+def build_worker_prompt(task: dict[str, Any]) -> str:
+    marker = f"SCRIBE-MULTITASK:{task['id']}"
+    return (
+        f"{marker}\n"
+        f"[独立归档任务 #{task['id']}]\n"
+        "你正在以 scribe 身份在独立会话中处理一条任务；不要等待或引用其他任务。\n"
+        f"来源链接：{task.get('url') or ''}\n"
+        f"用户原始消息：\n{task.get('text') or ''}\n\n"
+        "要求：\n"
+        "1. 只处理上面这一条来源；按当前 profile 的主规则与适用 skill（article-archival 等）完成归档/阅读请求。\n"
+        "2. 若该来源已有正式归档，复用旧档，不重复创建笔记；若没有，则写入 Markdown 并生成/确认单文件离线 HTML 阅读附件。\n"
+        "3. 不要向任何聊天渠道发送消息；只输出最终回复。\n"
+        "4. 最终回复末尾附加一个 ```json 代码块，字段："
+        '{"status":"done|reused|failed","title":"标题","summary":"一两句核心摘要",'
+        '"md_path":"Markdown 绝对路径或空","html_path":"HTML 绝对路径或空","error":"失败原因或空"}。\n'
+        "5. status=done/reused 时 md_path 必须指向实际存在的 Markdown 文件，html_path 指向实际存在的 HTML 附件；"
+        "status=failed 时填写 error。\n"
+    )
+
+
+def parse_worker_output(stdout: str) -> dict[str, Any]:
+    blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", stdout or "", flags=re.DOTALL | re.IGNORECASE)
+    candidates = blocks[-3:][::-1] if blocks else []
+    if not candidates:
+        # Some workers omit the fence; take the last JSON-looking line/object.
+        stripped = (stdout or "").strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            candidates = [stripped]
+        else:
+            for line in reversed(stripped.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    candidates.append(line)
+                    break
+    last_error: Optional[Exception] = None
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except Exception as exc:
+            last_error = exc
+            continue
+        if not isinstance(data, dict):
+            continue
+        status = str(data.get("status") or "").strip().lower()
+        if status not in {"done", "reused", "failed"}:
+            last_error = ValueError(f"invalid status {status!r}")
+            continue
+        return {
+            "status": status,
+            "title": str(data.get("title") or "").strip(),
+            "summary": str(data.get("summary") or "").strip(),
+            "md_path": str(data.get("md_path") or "").strip(),
+            "html_path": str(data.get("html_path") or "").strip(),
+            "error": str(data.get("error") or "").strip(),
+        }
+    raise ValueError(f"worker output has no valid result JSON block ({last_error})")
+
+
+def _clean_path(value: str) -> str:
+    value = (value or "").strip().strip("\"'`")
+    if value.startswith("~/"):
+        value = str(Path(value).expanduser())
+    return value
+
+
+def _find_hermes_bin() -> str:
+    env_bin = os.environ.get("HERMES_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    candidate = Path.home() / ".hermes" / "hermes-agent" / ".hermes" / "bin" / "hermes"
+    if candidate.is_file():
+        return str(candidate)
+    return shutil.which("hermes") or "hermes"
+
+
+def _profile_name_from_home(home: Optional[Path]) -> str:
+    if home is None:
+        return ""
+    home = Path(home)
+    if home.parent.name == "profiles":
+        return home.name
+    return "default" if home.name == ".hermes" else home.name
+
+
+class _ClosingConnection(sqlite3.Connection):
+    """SQLite connection whose context manager commits/rolls back AND closes the fd."""
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        data_dir: str | Path,
+        *,
+        settings: Optional[dict[str, Any]] = None,
+        runner: Optional[Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]] = None,
+        transport: Any = None,
+        display_name: str = "Scribe",
+        profile_home: str | Path | None = None,
+        store_path: str | Path | None = None,
+        log_dir: str | Path | None = None,
+        adapter_provider: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        merged = dict(DEFAULT_SETTINGS)
+        for key, value in (settings or {}).items():
+            if value is not None:
+                merged[key] = value
+        self.settings = self._coerce_settings(merged)
+        self.enabled = bool(self.settings["enabled"])
+        self.data_dir = Path(data_dir)
+        self.db_path = Path(store_path) if store_path else self.data_dir / "multitask.sqlite3"
+        self.log_dir = Path(log_dir) if log_dir else self.data_dir / "worker-logs"
+        self.display_name = display_name or "Scribe"
+        self.profile_name = self.settings.get("worker_profile") or _profile_name_from_home(
+            Path(profile_home) if profile_home else None
+        )
+        self._runner = runner
+        self._transport = transport
+        self._adapter_provider = adapter_provider
+        self._settings_grace = float(self.settings["finalize_grace_seconds"])
+        self._started = False
+        self._stopping = False
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._bg: set[asyncio.Task] = set()
+        self._worker_tasks: dict[int, asyncio.Task] = {}
+        self._procs: dict[int, asyncio.subprocess.Process] = {}
+        self._finalize_handles: dict[int, asyncio.TimerHandle] = {}
+        self._retry_handle: Optional[asyncio.TimerHandle] = None
+        self._card_dirty: set[tuple[str, int]] = set()
+        self._card_event: Optional[asyncio.Event] = None
+        self._card_task: Optional[asyncio.Task] = None
+        self._card_lock: Optional[asyncio.Lock] = None
+        self._db_ready = False
+
+    @staticmethod
+    def _coerce_settings(raw: dict[str, Any]) -> dict[str, Any]:
+        def as_int(key: str, minimum: int) -> int:
+            try:
+                return max(minimum, int(raw.get(key, DEFAULT_SETTINGS[key])))
+            except (TypeError, ValueError):
+                return int(DEFAULT_SETTINGS[key])
+
+        def as_float(key: str, minimum: float) -> float:
+            try:
+                return max(minimum, float(raw.get(key, DEFAULT_SETTINGS[key])))
+            except (TypeError, ValueError):
+                return float(DEFAULT_SETTINGS[key])
+
+        extra_args = raw.get("worker_extra_args") or ()
+        if isinstance(extra_args, str):
+            extra_args = tuple(part for part in extra_args.split() if part)
+        else:
+            extra_args = tuple(str(part) for part in extra_args)
+        return {
+            "enabled": raw.get("enabled", True) not in (False, "false", "0", 0),
+            "intercept_scope": str(raw.get("intercept_scope") or "dm").lower(),
+            "max_parallel": as_int("max_parallel", 1),
+            "max_retries": as_int("max_retries", 0),
+            "worker_timeout_seconds": as_float("worker_timeout_seconds", 0.05),
+            "retry_backoff_seconds": as_float("retry_backoff_seconds", 0.0),
+            "finalize_grace_seconds": as_float("finalize_grace_seconds", 0.0),
+            "card_update_interval_seconds": as_float("card_update_interval_seconds", 0.0),
+            "card_api_retries": as_int("card_api_retries", 1),
+            "attachment_retries": as_int("attachment_retries", 0),
+            "worker_bin": str(raw.get("worker_bin") or ""),
+            "worker_profile": str(raw.get("worker_profile") or ""),
+            "worker_extra_args": extra_args,
+            "worker_cwd": str(raw.get("worker_cwd") or ""),
+        }
+
+    # ── database ─────────────────────────────────────────────────────────
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=10, factory=_ClosingConnection)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    def _ensure_db(self) -> None:
+        if self._db_ready:
+            return
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS batches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id TEXT NOT NULL,
+                    thread_id TEXT,
+                    session_key TEXT,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    closed_at REAL,
+                    progress_card_id TEXT,
+                    progress_message_id TEXT,
+                    progress_sequence INTEGER NOT NULL DEFAULT 0,
+                    progress_revision TEXT,
+                    result_card_id TEXT,
+                    result_message_id TEXT,
+                    result_sequence INTEGER NOT NULL DEFAULT 0,
+                    result_revision TEXT,
+                    result_sent INTEGER NOT NULL DEFAULT 0,
+                    result_fallback INTEGER NOT NULL DEFAULT 0,
+                    attachments_done INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_batches_chat_status ON batches(chat_id, status);
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id INTEGER NOT NULL REFERENCES batches(id),
+                    chat_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    source_key TEXT NOT NULL,
+                    url TEXT,
+                    text TEXT NOT NULL,
+                    title TEXT,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    recoveries INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at REAL NOT NULL DEFAULT 0,
+                    started_at REAL,
+                    finished_at REAL,
+                    worker_pid INTEGER,
+                    result_kind TEXT,
+                    summary TEXT,
+                    md_path TEXT,
+                    html_path TEXT,
+                    error TEXT,
+                    dedupe_of INTEGER,
+                    html_state TEXT NOT NULL DEFAULT 'none',
+                    html_error TEXT,
+                    log_path TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_message_source
+                    ON tasks(chat_id, message_id, source_key);
+                CREATE INDEX IF NOT EXISTS idx_tasks_batch_status ON tasks(batch_id, status);
+                """
+            )
+            conn.commit()
+        self._db_ready = True
+
+    def _kill_stale_worker(self, task_id: int, pid: Optional[int]) -> None:
+        if not pid:
+            return
+        marker = f"SCRIBE-MULTITASK:{task_id}"
+        try:
+            shown = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True, text=True, timeout=3,
+            ).stdout
+        except Exception:
+            shown = ""
+        if marker not in shown:
+            return
+        try:
+            os.killpg(int(pid), signal.SIGKILL)
+        except Exception:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except Exception:
+                pass
+
+    def _recover_sync(self) -> list[int]:
+        self._ensure_db()
+        open_batches: list[int] = []
+        now = _now()
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, batch_id, attempts, recoveries, worker_pid FROM tasks WHERE status='running'").fetchall()
+            for row in rows:
+                self._kill_stale_worker(row["id"], row["worker_pid"])
+                recoveries = int(row["recoveries"] or 0) + 1
+                if recoveries > int(self.settings["max_retries"]) + 3:
+                    conn.execute(
+                        "UPDATE tasks SET status='failed', result_kind='failed', error=?, worker_pid=NULL, "
+                        "finished_at=?, updated_at=? WHERE id=?",
+                        ("多次进程中断，任务已停止", now, now, row["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET status='queued', attempts=MAX(0, attempts-1), recoveries=?, "
+                        "worker_pid=NULL, next_attempt_at=0, error=NULL, updated_at=? WHERE id=?",
+                        (recoveries, now, row["id"]),
+                    )
+            # A crash during upload may have happened before or after Feishu accepted it; retry once.
+            conn.execute("UPDATE tasks SET html_state='pending', updated_at=? WHERE html_state='sending'", (now,))
+            # closing batches with unsent result can finish; closed batches are already complete.
+            conn.execute("UPDATE batches SET status='open', updated_at=? WHERE status='closing' AND result_sent=0", (now,))
+            open_batches = [r["id"] for r in conn.execute("SELECT id FROM batches WHERE status IN ('open','closing') ORDER BY id")]
+            conn.commit()
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        return open_batches
+
+    # ── runtime lifecycle ────────────────────────────────────────────────
+    async def start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        self._stopping = False
+        self._loop = asyncio.get_running_loop()
+        self._card_event = asyncio.Event()
+        self._card_lock = asyncio.Lock()
+        open_batches = await asyncio.to_thread(self._recover_sync)
+        self._card_task = self._spawn(self._card_loop(), "scribe-multitask-cards")
+        for batch_id in open_batches:
+            self._schedule_card("progress", batch_id)
+            self._schedule_card("result", batch_id) if self._batch_result_pending(batch_id) else None
+        self._pump()
+
+    async def bind_adapter(self, transport: Any) -> None:
+        self._transport = transport
+        if not self._started:
+            await self.start()
+        else:
+            self._pump()
+
+    def unbind_adapter(self, transport: Any) -> None:
+        if self._transport is transport:
+            self._transport = None
+
+    def _spawn(self, coro: Awaitable[Any], name: str) -> asyncio.Task:
+        loop = self._loop or asyncio.get_running_loop()
+        task = loop.create_task(coro, name=name)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+        return task
+
+    async def stop(self) -> None:
+        self._stopping = True
+        for handle in list(self._finalize_handles.values()):
+            handle.cancel()
+        self._finalize_handles.clear()
+        if self._retry_handle:
+            self._retry_handle.cancel()
+            self._retry_handle = None
+        workers = list(self._worker_tasks.values())
+        for task in workers:
+            task.cancel()
+        for proc in list(self._procs.values()):
+            await self._terminate_process(proc)
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        if self._card_task:
+            self._card_task.cancel()
+        card_task = self._card_task
+        for task in list(self._bg):
+            task.cancel()
+        if self._bg:
+            await asyncio.gather(*list(self._bg), return_exceptions=True)
+        # Requeue whatever this process had in flight so the next start resumes it.
+        if self._started:
+            try:
+                with self._connect() as conn:
+                    now = _now()
+                    conn.execute(
+                        "UPDATE tasks SET status='queued', worker_pid=NULL, attempts=MAX(0, attempts-1), "
+                        "next_attempt_at=0, updated_at=? WHERE status='running'",
+                        (now,),
+                    )
+                    conn.commit()
+            except Exception:
+                logger.debug("multitask stop requeue skipped", exc_info=True)
+        self._worker_tasks.clear()
+        self._procs.clear()
+        self._started = False
+
+    async def _close_async(self) -> None:
+        await self.stop()
+
+    def close_now(self) -> None:
+        """Best-effort synchronous cleanup for plugin unload callbacks."""
+        self._stopping = True
+        loop = self._loop
+        if loop and loop.is_running():
+            loop.call_soon_threadsafe(lambda: loop.create_task(self._close_async()))
+        else:
+            for proc in list(self._procs.values()):
+                with contextlib_suppress():
+                    proc.kill()
+
+    # ── ingress ──────────────────────────────────────────────────────────
+    def has_active_batch(self, chat_id: str) -> bool:
+        try:
+            self._ensure_db()
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM batches WHERE chat_id=? AND status IN ('open','closing') LIMIT 1",
+                    (str(chat_id),),
+                ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+
+    async def pre_dispatch(self, event: Any, gateway: Any) -> Optional[dict[str, Any]]:
+        try:
+            if not self.enabled or getattr(event, "internal", False):
+                return None
+            source = getattr(event, "source", None)
+            if source is None:
+                return None
+            if _platform_value(getattr(source, "platform", "")) != "feishu":
+                return None
+            chat_type = str(getattr(source, "chat_type", "") or "").lower()
+            if self.settings["intercept_scope"] == "dm" and chat_type != "dm":
+                return None
+            text = getattr(event, "text", "") or ""
+            stripped = text.lstrip()
+            if not stripped or stripped.startswith(("/", "!")):
+                return None
+            if not extract_urls(text):
+                return None
+            authorize = getattr(gateway, "_is_user_authorized_for_source", None)
+            if not callable(authorize) or not authorize(source):
+                return None
+            if self._transport is None and self._adapter_provider is not None:
+                adapter = self._adapter_provider()
+                if adapter is not None:
+                    await self.bind_adapter(adapter)
+            if self._transport is None:
+                return None
+            if not self._started:
+                await self.start()
+            if self._transport is None:
+                return None
+            chat_id = str(getattr(source, "chat_id", "") or "")
+            message_id = str(getattr(event, "message_id", "") or "")
+            if not chat_id or not message_id:
+                return None
+            session_key = str(getattr(event, "session_key", "") or "")
+            source_dict = source.to_dict() if hasattr(source, "to_dict") else None
+            result = self.enqueue_text(
+                chat_id, text, message_id,
+                thread_id=getattr(source, "thread_id", None),
+                session_key=session_key or None,
+                source=source_dict,
+            )
+            if not result:
+                return None
+            return {"action": "skip", "reason": f"scribe-multitask:batch={result['batch_id']}"}
+        except Exception:
+            logger.warning("Scribe multitask dispatch failed; falling back to gateway", exc_info=True)
+            return None
+
+    def enqueue_text(
+        self,
+        chat_id: str,
+        text: str,
+        message_id: str,
+        *,
+        thread_id: Optional[str] = None,
+        session_key: Optional[str] = None,
+        source: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        urls = extract_urls(text)
+        if not urls:
+            return None
+        self._ensure_db()
+        now = _now()
+        unique_urls: list[str] = []
+        seen_keys: set[str] = set()
+        for url in urls:
+            key = normalize_source_key(url)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique_urls.append(url)
+        created: list[int] = []
+        duplicate_ids: list[int] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            batch = conn.execute(
+                "SELECT * FROM batches WHERE chat_id=? AND status='open' ORDER BY id DESC LIMIT 1",
+                (chat_id,),
+            ).fetchone()
+            if batch is None:
+                cur = conn.execute(
+                    "INSERT INTO batches(chat_id, thread_id, session_key, status, created_at, updated_at) "
+                    "VALUES(?,?,?,'open',?,?)",
+                    (chat_id, thread_id, session_key, now, now),
+                )
+                batch_id = int(cur.lastrowid)
+            else:
+                batch_id = int(batch["id"])
+                conn.execute("UPDATE batches SET updated_at=? WHERE id=?", (now, batch_id))
+            for url in unique_urls:
+                source_key = normalize_source_key(url)
+                existing_message = conn.execute(
+                    "SELECT id, batch_id FROM tasks WHERE chat_id=? AND message_id=? AND source_key=?",
+                    (chat_id, message_id, source_key),
+                ).fetchone()
+                if existing_message:
+                    batch_id = int(existing_message["batch_id"])
+                    duplicate_ids.append(int(existing_message["id"]))
+                    continue
+                canonical = conn.execute(
+                    "SELECT id FROM tasks WHERE batch_id=? AND source_key=? AND dedupe_of IS NULL ORDER BY id LIMIT 1",
+                    (batch_id, source_key),
+                ).fetchone()
+                dedupe_of = int(canonical["id"]) if canonical else None
+                cur = conn.execute(
+                    "INSERT INTO tasks(batch_id, chat_id, message_id, source_key, url, text, status, dedupe_of, "
+                    "next_attempt_at, created_at, updated_at) VALUES(?,?,?,?,?,?,'queued',?,0,?,?)",
+                    (batch_id, chat_id, message_id, source_key, url, text, dedupe_of, now, now),
+                )
+                created.append(int(cur.lastrowid))
+            conn.commit()
+        self._cancel_finalize(batch_id)
+        if created:
+            self._schedule_card("progress", batch_id)
+            self._pump()
+        return {"batch_id": batch_id, "task_ids": created, "existing_ids": duplicate_ids, "urls": unique_urls}
+
+    # ── task scheduling ──────────────────────────────────────────────────
+    def _cancel_finalize(self, batch_id: int) -> None:
+        handle = self._finalize_handles.pop(batch_id, None)
+        if handle:
+            handle.cancel()
+
+    def _worker_prompt_and_run(self, task: sqlite3.Row) -> tuple[str, Awaitable[dict[str, Any]]]:
+        prompt = build_worker_prompt(dict(task))
+        if self._runner is not None:
+            return prompt, self._runner(dict(task), prompt)
+        return prompt, self._spawn_worker_subprocess(task, prompt)
+
+    async def _spawn_worker_subprocess(self, task: sqlite3.Row, prompt: str) -> dict[str, Any]:
+        binary = self.settings["worker_bin"] or _find_hermes_bin()
+        args = [binary]
+        if self.profile_name:
+            args += ["-p", self.profile_name]
+        args += ["-z", prompt]
+        args += list(self.settings["worker_extra_args"])
+        env = os.environ.copy()
+        env.setdefault("PYTHONUNBUFFERED", "1")
+        cwd = self.settings["worker_cwd"] or str(Path.home())
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+            cwd=cwd,
+            env=env,
+        )
+        self._procs[int(task["id"])] = proc
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE tasks SET worker_pid=?, updated_at=? WHERE id=?",
+                    (proc.pid, _now(), task["id"]),
+                )
+                conn.commit()
+        except Exception:
+            logger.debug("failed to persist worker pid", exc_info=True)
+        try:
+            stdout, stderr = await proc.communicate()
+        except asyncio.CancelledError:
+            await self._terminate_process(proc)
+            raise
+        finally:
+            self._procs.pop(int(task["id"]), None)
+        return {
+            "returncode": proc.returncode,
+            "stdout": stdout.decode("utf-8", errors="replace"),
+            "stderr": stderr.decode("utf-8", errors="replace"),
+        }
+
+    @staticmethod
+    async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+
+    def _claim_next_queued(self, slots: int) -> list[dict[str, Any]]:
+        if slots <= 0:
+            return []
+        now = _now()
+        claimed: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT t.* FROM tasks t JOIN batches b ON b.id=t.batch_id "
+                "WHERE t.status='queued' AND t.dedupe_of IS NULL AND b.status='open' "
+                "AND t.next_attempt_at <= ? ORDER BY t.id LIMIT ?",
+                (now, slots),
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    "UPDATE tasks SET status='running', attempts=attempts+1, started_at=?, "
+                    "finished_at=NULL, worker_pid=NULL, updated_at=? WHERE id=?",
+                    (now, now, row["id"]),
+                )
+                data = dict(row)
+                data["attempts"] = int(row["attempts"]) + 1
+                data["status"] = "running"
+                claimed.append(data)
+                self._schedule_card("progress", int(row["batch_id"]))
+            conn.commit()
+        return claimed
+
+    def _resolve_duplicates_sync(self) -> bool:
+        changed = False
+        now = _now()
+        with self._connect() as conn:
+            aliases = conn.execute(
+                "SELECT * FROM tasks WHERE dedupe_of IS NOT NULL AND status IN ('queued','running') ORDER BY id"
+            ).fetchall()
+            for alias in aliases:
+                canonical = conn.execute("SELECT * FROM tasks WHERE id=?", (alias["dedupe_of"],)).fetchone()
+                if canonical is None:
+                    conn.execute(
+                        "UPDATE tasks SET status='failed', result_kind='failed', error=?, finished_at=?, updated_at=? WHERE id=?",
+                        ("同源任务不存在", now, now, alias["id"]),
+                    )
+                    changed = True
+                    continue
+                if canonical["status"] not in TASK_TERMINAL:
+                    continue
+                if canonical["status"] in ("done", "reused"):
+                    conn.execute(
+                        "UPDATE tasks SET status='reused', result_kind='reused', title=?, summary=?, md_path=?, "
+                        "html_path=?, html_state='duplicate', error=NULL, finished_at=?, updated_at=? WHERE id=?",
+                        (canonical["title"], canonical["summary"], canonical["md_path"], canonical["html_path"],
+                         now, now, alias["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET status='failed', result_kind='failed', title=?, "
+                        "error=?, html_state='none', finished_at=?, updated_at=? WHERE id=?",
+                        (canonical["title"] or alias["title"],
+                         f"同源任务失败：{canonical['error'] or '未知错误'}", now, now, alias["id"]),
+                    )
+                changed = True
+                self._schedule_card("progress", int(alias["batch_id"]))
+            conn.commit()
+        return changed
+
+    def _pump(self) -> None:
+        if self._stopping or not self._started or self._transport is None or self._loop is None:
+            return
+        if self._loop.is_closed():
+            return
+        try:
+            self._resolve_duplicates_sync()
+        except Exception:
+            logger.debug("duplicate resolution failed", exc_info=True)
+        slots = int(self.settings["max_parallel"]) - len(self._worker_tasks)
+        claimed = self._claim_next_queued(slots) if slots > 0 else []
+        for task in claimed:
+            tid = int(task["id"])
+            worker = self._spawn(self._run_task(task), f"scribe-multitask-task-{tid}")
+            self._worker_tasks[tid] = worker
+        # Wake again for delayed retries.
+        if self._loop is not None:
+            try:
+                self._ensure_retry_timer()
+                self._maybe_finalize_open_batches()
+            except Exception:
+                logger.debug("pump post-step failed", exc_info=True)
+
+    def _ensure_retry_timer(self) -> None:
+        if not self._started or self._loop is None:
+            return
+        if self._retry_handle is not None and not self._retry_handle.cancelled():
+            return
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MIN(next_attempt_at) AS nxt FROM tasks t JOIN batches b ON b.id=t.batch_id "
+                "WHERE t.status='queued' AND t.dedupe_of IS NULL AND b.status='open' AND t.next_attempt_at > ?",
+                (_now(),),
+            ).fetchone()
+        if not row or row["nxt"] is None:
+            return
+        delay = max(0.01, float(row["nxt"]) - _now())
+        def _fire() -> None:
+            self._retry_handle = None
+            self._pump()
+        self._retry_handle = self._loop.call_later(delay, _fire)
+
+    def _maybe_finalize_open_batches(self) -> None:
+        if not self._started or self._loop is None:
+            return
+        with self._connect() as conn:
+            batches = conn.execute("SELECT id FROM batches WHERE status='open'").fetchall()
+            for batch in batches:
+                batch_id = int(batch["id"])
+                active = conn.execute(
+                    "SELECT COUNT(*) AS n FROM tasks WHERE batch_id=? AND status IN ('queued','running')",
+                    (batch_id,),
+                ).fetchone()["n"]
+                if active == 0 and batch_id not in self._finalize_handles:
+                    delay = float(self.settings["finalize_grace_seconds"])
+                    handle = self._loop.call_later(
+                        delay, lambda bid=batch_id: self._fire_finalize(bid)
+                    )
+                    self._finalize_handles[batch_id] = handle
+                elif active > 0:
+                    self._cancel_finalize(batch_id)
+
+    def _fire_finalize(self, batch_id: int) -> None:
+        self._finalize_handles.pop(batch_id, None)
+        if not self._stopping and self._started:
+            self._spawn(self._finalize_batch(batch_id), f"scribe-multitask-finalize-{batch_id}")
+
+    def _write_log(self, task: dict[str, Any], payload: str) -> str:
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            path = self.log_dir / f"task-{task['id']}-attempt-{task.get('attempts', 1)}.log"
+            path.write_text(payload, encoding="utf-8")
+            return str(path)
+        except Exception:
+            return ""
+
+    async def _run_task(self, task: dict[str, Any]) -> None:
+        tid = int(task["id"])
+        batch_id = int(task["batch_id"])
+        try:
+            prompt, result_awaitable = self._worker_prompt_and_run(task)  # type: ignore[arg-type]
+            result = await asyncio.wait_for(result_awaitable, timeout=float(self.settings["worker_timeout_seconds"]))
+            stdout = str(result.get("stdout") or "")
+            stderr = str(result.get("stderr") or "")
+            code = int(result.get("returncode", result.get("exit_code", 0)) or 0)
+            log_path = self._write_log(task, f"prompt:\n{prompt}\n\nexit={code}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}\n")
+            if code != 0:
+                snippet = line_text(stderr.strip() or stdout.strip() or f"exit {code}", 180)
+                raise RuntimeError(f"worker exit {code}: {snippet}")
+            parsed = parse_worker_output(stdout)
+            self._complete_task(tid, parsed, log_path)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            await self._retry_or_fail(tid, f"worker 超时（>{int(float(self.settings['worker_timeout_seconds']))}s）")
+        except Exception as exc:
+            await self._retry_or_fail(tid, str(exc))
+        finally:
+            self._worker_tasks.pop(tid, None)
+            if not self._stopping:
+                self._resolve_duplicates_sync()
+                self._schedule_card("progress", batch_id)
+                self._pump()
+
+    def _complete_task(self, tid: int, parsed: dict[str, Any], log_path: str) -> None:
+        now = _now()
+        status = parsed["status"]
+        with self._connect() as conn:
+            if status == "failed":
+                conn.execute(
+                    "UPDATE tasks SET status='failed', result_kind='failed', title=?, summary=?, error=?, "
+                    "html_state='none', log_path=?, finished_at=?, updated_at=? WHERE id=?",
+                    (parsed["title"], parsed["summary"], parsed["error"] or "worker 报告失败",
+                     log_path, now, now, tid),
+                )
+                conn.commit()
+                return
+            md_path = _clean_path(parsed["md_path"])
+            html_path = _clean_path(parsed["html_path"])
+            if not md_path or not Path(md_path).is_file():
+                conn.execute(
+                    "UPDATE tasks SET status='failed', result_kind='failed', title=?, summary=?, "
+                    "error=?, html_state='none', log_path=?, finished_at=?, updated_at=? WHERE id=?",
+                    (parsed["title"], parsed["summary"], f"归档结果缺少存在的 Markdown：{md_path or '空'}",
+                     log_path, now, now, tid),
+                )
+                conn.commit()
+                return
+            html_error = None
+            if not html_path:
+                html_state = "failed"
+                html_error = "worker 未提供 HTML 路径"
+            elif not Path(html_path).is_file():
+                html_state = "failed"
+                html_error = f"HTML 文件不存在：{html_path}"
+            else:
+                html_state = "pending"
+            conn.execute(
+                "UPDATE tasks SET status=?, result_kind=?, title=?, summary=?, md_path=?, html_path=?, "
+                "error=?, html_state=?, html_error=?, log_path=?, finished_at=?, updated_at=? WHERE id=?",
+                (status, status, parsed["title"] or "（无标题）", parsed["summary"], md_path, html_path,
+                 html_error, html_state, html_error, log_path, now, now, tid),
+            )
+            conn.commit()
+        self._resolve_duplicates_sync()
+
+    async def _retry_or_fail(self, tid: int, error: str) -> None:
+        now = _now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT batch_id, attempts FROM tasks WHERE id=?", (tid,)).fetchone()
+            if row is None:
+                return
+            attempts = int(row["attempts"] or 0)
+            max_retries = int(self.settings["max_retries"])
+            if attempts <= max_retries:
+                delay = float(self.settings["retry_backoff_seconds"]) * (2 ** max(0, attempts - 1))
+                conn.execute(
+                    "UPDATE tasks SET status='queued', next_attempt_at=?, error=?, updated_at=? WHERE id=?",
+                    (now + delay, error, now, tid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tasks SET status='failed', result_kind='failed', error=?, html_state='none', "
+                    "finished_at=?, updated_at=? WHERE id=?",
+                    (error, now, now, tid),
+                )
+            conn.commit()
+            batch_id = int(row["batch_id"])
+        self._schedule_card("progress", batch_id)
+        self._resolve_duplicates_sync()
+        self._pump()
+
+    # ── snapshots and cards ──────────────────────────────────────────────
+    def _session_elapsed(self, batch: sqlite3.Row, tasks: list[sqlite3.Row]) -> float:
+        end = batch["closed_at"] or _now()
+        return max(0.0, float(end) - float(batch["created_at"]))
+
+    @staticmethod
+    def _display_path(path: Optional[str]) -> str:
+        if not path:
+            return ""
+        marker = "/knowledge/"
+        if marker in path:
+            return "knowledge/" + path.split(marker, 1)[1]
+        return path
+
+    def _snapshot(self, batch_id: int) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            batch = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+            if batch is None:
+                return None
+            tasks = conn.execute("SELECT * FROM tasks WHERE batch_id=? ORDER BY id", (batch_id,)).fetchall()
+        rows = []
+        for index, task in enumerate(tasks, 1):
+            rows.append({
+                "id": int(task["id"]),
+                "index": index,
+                "status": task["status"],
+                "title": task["title"] or "",
+                "url": task["url"] or "",
+                "path": self._display_path(task["md_path"]),
+                "md_path": task["md_path"] or "",
+                "html_path": task["html_path"] or "",
+                "html_state": task["html_state"],
+                "html_error": task["html_error"] or "",
+                "summary": task["summary"] or "",
+                "error": task["error"] or "",
+                "attempts": int(task["attempts"] or 0),
+                "dedupe_of": task["dedupe_of"],
+            })
+        attachments = {"total": 0, "sent": 0, "pending": 0, "failed": 0}
+        for task in tasks:
+            if task["status"] not in ("done", "reused") or not task["html_path"]:
+                continue
+            if task["html_state"] in ("duplicate",):
+                continue
+            attachments["total"] += 1
+            state = task["html_state"]
+            if state == "sent":
+                attachments["sent"] += 1
+            elif state == "failed":
+                attachments["failed"] += 1
+            else:
+                attachments["pending"] += 1
+        return {
+            "batch_id": batch_id,
+            "elapsed": self._session_elapsed(batch, tasks),
+            "total": len(rows),
+            "tasks": rows,
+            "attachments": attachments,
+        }
+
+    def _schedule_card(self, kind: str, batch_id: int) -> None:
+        if not self._started or self._loop is None or self._card_event is None:
+            return
+        if self._loop.is_closed():
+            return
+        self._card_dirty.add((kind, int(batch_id)))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._loop
+        loop.call_soon_threadsafe(self._card_event.set)
+
+    def _wake_card_loop(self) -> None:
+        if self._card_event is not None and self._loop is not None and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self._card_event.set)
+            except RuntimeError:
+                pass
+
+    async def _card_loop(self) -> None:
+        assert self._card_event is not None
+        while not self._stopping:
+            await self._card_event.wait()
+            self._card_event.clear()
+            interval = float(self.settings["card_update_interval_seconds"])
+            if interval > 0:
+                await asyncio.sleep(interval)
+            while self._card_dirty and not self._stopping:
+                kind, batch_id = self._card_dirty.pop()
+                try:
+                    if kind == "progress":
+                        await self._refresh_progress(batch_id)
+                    elif kind == "result":
+                        await self._refresh_result_card(batch_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning("Scribe multitask %s card refresh failed for batch %s", kind, batch_id, exc_info=True)
+
+    def _batch_result_pending(self, batch_id: int) -> bool:
+        try:
+            with self._connect() as conn:
+                row = conn.execute("SELECT result_sent FROM batches WHERE id=?", (batch_id,)).fetchone()
+            return bool(row and not row["result_sent"])
+        except Exception:
+            return False
+
+    async def _retry_call(self, label: str, fn: Callable[[], Awaitable[Any]], attempts: int,
+                          validator: Optional[Callable[[Any], bool]] = None) -> Any:
+        last_exc: Optional[Exception] = None
+        for attempt in range(attempts):
+            try:
+                result = await fn()
+                if result is None or result is False:
+                    raise RuntimeError(f"{label} returned empty result")
+                if validator is not None and not validator(result):
+                    detail = getattr(result, "error", "rejected") or "rejected"
+                    raise RuntimeError(f"{label} failed: {detail}")
+                return result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt < attempts - 1 and float(self.settings["retry_backoff_seconds"]) > 0:
+                    await asyncio.sleep(float(self.settings["retry_backoff_seconds"]) * (2 ** attempt))
+        raise RuntimeError(f"{label} failed: {last_exc}") from last_exc
+
+    def _card_metadata(self, batch: sqlite3.Row) -> Optional[dict[str, Any]]:
+        thread_id = batch["thread_id"]
+        return {"thread_id": thread_id} if thread_id else None
+
+    async def _refresh_progress(self, batch_id: int) -> None:
+        if self._transport is None:
+            return
+        snapshot = self._snapshot(batch_id)
+        if snapshot is None:
+            return
+        revision = hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        with self._connect() as conn:
+            batch = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+        if batch is None:
+            return
+        if batch["progress_revision"] == revision and batch["progress_message_id"]:
+            return
+        payload = batch_progress_card(snapshot, display_name=self.display_name)
+        card_id = batch["progress_card_id"]
+        if not card_id:
+            created = await self._retry_call(
+                "create progress card",
+                lambda: self._transport.mt_create_card(payload),
+                int(self.settings["card_api_retries"]),
+            )
+            card_id = str(created)
+            with self._connect() as conn:
+                conn.execute("UPDATE batches SET progress_card_id=?, updated_at=? WHERE id=?", (card_id, _now(), batch_id))
+                conn.commit()
+        if not batch["progress_message_id"]:
+            result = await self._retry_call(
+                "send progress card",
+                lambda: self._transport.mt_send_card(
+                    batch["chat_id"], card_id, metadata=self._card_metadata(batch),
+                    uuid_value=stable_uuid("progress", batch_id),
+                ),
+                int(self.settings["card_api_retries"]),
+                validator=lambda r: bool(getattr(r, "success", False)),
+            )
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE batches SET progress_message_id=?, progress_revision=?, updated_at=? WHERE id=?",
+                    (getattr(result, "message_id", None), revision, _now(), batch_id),
+                )
+                conn.commit()
+            return
+        async with self._card_lock:  # type: ignore[union-attr]
+            with self._connect() as conn:
+                current = conn.execute("SELECT progress_sequence FROM batches WHERE id=?", (batch_id,)).fetchone()
+                sequence = int(current["progress_sequence"] or 0) + 1
+                conn.execute("UPDATE batches SET progress_sequence=?, updated_at=? WHERE id=?", (sequence, _now(), batch_id))
+                conn.commit()
+            await self._retry_call(
+                "update progress card",
+                lambda: self._transport.mt_update_card(card_id, sequence, payload),
+                int(self.settings["card_api_retries"]),
+            )
+            with self._connect() as conn:
+                conn.execute("UPDATE batches SET progress_revision=?, updated_at=? WHERE id=?", (revision, _now(), batch_id))
+                conn.commit()
+
+    async def _refresh_result_card(self, batch_id: int, *, force: bool = False) -> None:
+        if self._transport is None:
+            return
+        snapshot = self._snapshot(batch_id)
+        if snapshot is None:
+            return
+        revision = hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        with self._connect() as conn:
+            batch = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+        if batch is None or not batch["result_sent"] or batch["result_fallback"] or not batch["result_card_id"]:
+            return
+        if batch["result_revision"] == revision:
+            return
+        payload = batch_result_card(snapshot, display_name=self.display_name)
+        async with self._card_lock:  # type: ignore[union-attr]
+            with self._connect() as conn:
+                current = conn.execute("SELECT result_sequence FROM batches WHERE id=?", (batch_id,)).fetchone()
+                sequence = int(current["result_sequence"] or 0) + 1
+                conn.execute("UPDATE batches SET result_sequence=?, updated_at=? WHERE id=?", (sequence, _now(), batch_id))
+                conn.commit()
+            try:
+                await self._retry_call(
+                    "update result card",
+                    lambda: self._transport.mt_update_card(batch["result_card_id"], sequence, payload),
+                    int(self.settings["card_api_retries"]),
+                )
+            except Exception:
+                logger.warning("Scribe multitask result card update failed for batch %s", batch_id, exc_info=True)
+                return
+            with self._connect() as conn:
+                conn.execute("UPDATE batches SET result_revision=?, updated_at=? WHERE id=?", (revision, _now(), batch_id))
+                conn.commit()
+
+    def _fallback_result_text(self, snapshot: dict[str, Any]) -> str:
+        counts = {"done": 0, "reused": 0, "failed": 0, "queued": 0, "running": 0}
+        for task in snapshot["tasks"]:
+            counts[task["status"]] = counts.get(task["status"], 0) + 1
+        lines = [
+            f"Scribe 归档结果：共 {snapshot['total']} 项，完成 {counts['done']}，复用旧档 {counts['reused']}，失败 {counts['failed']}。"
+        ]
+        for task in snapshot["tasks"]:
+            label = {"done": "已完成", "reused": "复用旧档", "failed": "失败"}.get(task["status"], task["status"])
+            title = task["title"] or task["url"] or "（无标题）"
+            line = f"{task['index']}. [{label}] {title}"
+            if task["status"] == "failed":
+                line += f" — {task['error'] or '未知错误'}"
+            elif task["md_path"]:
+                line += f" — {task['path']}"
+            lines.append(line)
+        return "\n".join(lines)
+
+    async def _finalize_batch(self, batch_id: int) -> None:
+        if self._stopping or self._transport is None:
+            return
+        # Transition synchronously before the first await: messages arriving from now on open a new batch.
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            batch = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+            if batch is None or batch["status"] != "open":
+                conn.rollback()
+                return
+            active = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE batch_id=? AND status IN ('queued','running')", (batch_id,)
+            ).fetchone()["n"]
+            if active:
+                conn.rollback()
+                self._maybe_finalize_open_batches()
+                return
+            conn.execute("UPDATE batches SET status='closing', updated_at=? WHERE id=?", (_now(), batch_id))
+            conn.commit()
+        self._cancel_finalize(batch_id)
+        try:
+            # 1. Final progress card flush (one card, in place).
+            try:
+                await self._refresh_progress(batch_id)
+            except Exception:
+                logger.warning("Scribe multitask final progress card failed for batch %s", batch_id, exc_info=True)
+            # 2. Single aggregated result card (idempotent message send).
+            await self._send_result_card(batch_id)
+            # 3. HTML attachments: one per unique completed/reused archive.
+            await self._deliver_attachments(batch_id)
+            # 4. Refresh result card with final attachment states.
+            await self._refresh_result_card(batch_id, force=True)
+        finally:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE batches SET status='closed', closed_at=COALESCE(closed_at, ?), updated_at=? WHERE id=?",
+                    (_now(), _now(), batch_id),
+                )
+                conn.commit()
+            logger.info("Scribe multitask batch %s finalized", batch_id)
+
+    async def _send_result_card(self, batch_id: int) -> None:
+        snapshot = self._snapshot(batch_id)
+        if snapshot is None or self._transport is None:
+            return
+        with self._connect() as conn:
+            batch = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+        if batch is None or batch["result_message_id"]:
+            return
+        payload = batch_result_card(snapshot, display_name=self.display_name)
+        card_id = batch["result_card_id"]
+        try:
+            if not card_id:
+                card_id = str(await self._retry_call(
+                    "create result card",
+                    lambda: self._transport.mt_create_card(payload),
+                    int(self.settings["card_api_retries"]),
+                ))
+                with self._connect() as conn:
+                    conn.execute("UPDATE batches SET result_card_id=?, updated_at=? WHERE id=?", (card_id, _now(), batch_id))
+                    conn.commit()
+            result = await self._retry_call(
+                "send result card",
+                lambda: self._transport.mt_send_card(
+                    batch["chat_id"], card_id, metadata=self._card_metadata(batch),
+                    uuid_value=stable_uuid("result", batch_id),
+                ),
+                int(self.settings["card_api_retries"]),
+                validator=lambda r: bool(getattr(r, "success", False)),
+            )
+            revision = hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE batches SET result_message_id=?, result_revision=?, result_sent=1, updated_at=? WHERE id=?",
+                    (getattr(result, "message_id", None), revision, _now(), batch_id),
+                )
+                conn.commit()
+        except Exception:
+            logger.warning("Scribe multitask result card unavailable; using text fallback for batch %s", batch_id, exc_info=True)
+            text = self._fallback_result_text(snapshot)
+            try:
+                result = await self._retry_call(
+                    "send fallback result text",
+                    lambda: self._transport.mt_send_text(batch["chat_id"], text, metadata=self._card_metadata(batch)),
+                    int(self.settings["card_api_retries"]),
+                    validator=lambda r: bool(getattr(r, "success", False)),
+                )
+            except Exception:
+                logger.error("Scribe multitask fallback result delivery failed for batch %s", batch_id, exc_info=True)
+                return
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE batches SET result_sent=1, result_fallback=1, updated_at=? WHERE id=?",
+                    (_now(), batch_id),
+                )
+                conn.commit()
+
+    async def _deliver_attachments(self, batch_id: int) -> None:
+        if self._transport is None:
+            return
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE batch_id=? AND status IN ('done','reused') "
+                "AND html_state='pending' AND html_path IS NOT NULL AND html_path != '' ORDER BY id",
+                (batch_id,),
+            ).fetchall()
+            batch = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+        attempts = 1 + int(self.settings["attachment_retries"])
+        for task in rows:
+            tid = int(task["id"])
+            if not Path(task["html_path"]).is_file():
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE tasks SET html_state='failed', html_error=?, updated_at=? WHERE id=?",
+                        ("HTML 文件不存在", _now(), tid),
+                    )
+                    conn.commit()
+                continue
+            with self._connect() as conn:
+                conn.execute("UPDATE tasks SET html_state='sending', updated_at=? WHERE id=?", (_now(), tid))
+                conn.commit()
+            try:
+                result = await self._retry_call(
+                    f"send attachment task {tid}",
+                    lambda path=task["html_path"], chat_id=batch["chat_id"]: self._transport.mt_send_document(
+                        chat_id, path, metadata=self._card_metadata(batch),
+                    ),
+                    attempts,
+                    validator=lambda r: bool(getattr(r, "success", False)),
+                )
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE tasks SET html_state='sent', html_error=NULL, updated_at=? WHERE id=?",
+                        (_now(), tid),
+                    )
+                    conn.commit()
+            except Exception as exc:
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE tasks SET html_state='failed', html_error=?, updated_at=? WHERE id=?",
+                        (line_text(str(exc), 180), _now(), tid),
+                    )
+                    conn.commit()
+        with self._connect() as conn:
+            conn.execute("UPDATE batches SET attachments_done=1, updated_at=? WHERE id=?", (_now(), batch_id))
+            conn.commit()
+
+
+class contextlib_suppress:
+    """Tiny local suppress context (avoids importing contextlib only for close_now)."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return True
+
+
+# Re-export for tests and integrations that want to inspect prompt format.
+__all__ = [
+    "Orchestrator", "DEFAULT_SETTINGS", "build_worker_prompt", "parse_worker_output",
+    "extract_urls", "normalize_source_key", "stable_uuid",
+]

@@ -1,5 +1,6 @@
 """Profile-scoped override for the installed official Feishu adapter."""
 
+import asyncio
 import dataclasses
 import logging
 
@@ -11,6 +12,7 @@ HOOKS = ("on_interim_message", "on_tool_start", "post_tool_call")
 
 def register(ctx):
     from gateway.platform_registry import platform_registry
+    from .src.multitask import DEFAULT_SETTINGS, Orchestrator
 
     handlers = {}
 
@@ -25,21 +27,61 @@ def register(ctx):
     for event in HOOKS:
         ctx.register_hook(event, dispatch(event))
 
+    name = ctx.get_config("display_name", DEFAULT_DISPLAY_NAME)
+    display_name = (line_text(name, 40) if isinstance(name, str) else "") or DEFAULT_DISPLAY_NAME
+    settings = {}
+    for key, default in DEFAULT_SETTINGS.items():
+        value = ctx.get_config(key, default)
+        settings[key] = default if value is None else value
+    manager = getattr(ctx, "_manager", None)
+    multitask = getattr(manager, "_scribe_feishu_cards_multitask", None) if manager is not None else None
+    if multitask is None:
+        multitask = {}
+        if manager is not None:
+            manager._scribe_feishu_cards_multitask = multitask
+    orchestrator = Orchestrator(
+        ctx.state.data_dir,
+        settings=settings,
+        display_name=display_name,
+        profile_home=getattr(ctx.state, "profile_home", None),
+        adapter_provider=lambda: multitask.get("adapter"),
+    )
+    multitask["orchestrator"] = orchestrator
+
+    async def pre_gateway_dispatch(event, gateway, session_store=None, **_):
+        current = multitask.get("orchestrator")
+        if current is None:
+            return None
+        return await current.pre_dispatch(event, gateway)
+
+    # Register the ingress hook before the platform check so catalog probes without the
+    # official adapter still see every declared hook; pre_dispatch is a no-op without an adapter.
+    ctx.register_hook("pre_gateway_dispatch", pre_gateway_dispatch)
+    ctx.on_unload(
+        lambda: orchestrator.close_now() if multitask.get("orchestrator") is orchestrator else None
+    )
+    existing_adapter = multitask.get("adapter")
+    if existing_adapter is not None:
+        try:
+            asyncio.get_running_loop().create_task(orchestrator.bind_adapter(existing_adapter))
+        except RuntimeError:
+            pass
+
     entry = platform_registry.get("feishu")
     if entry is None or entry.plugin_name != "feishu":
         logger.warning("Scribe cards skipped: official Feishu adapter was not registered first")
         return
     from .src.adapter import build_adapter
 
-    name = ctx.get_config("display_name", DEFAULT_DISPLAY_NAME)
-    display_name = (line_text(name, 40) if isinstance(name, str) else "") or DEFAULT_DISPLAY_NAME
-    manager = getattr(ctx, "_manager", None)
     active = getattr(manager, "_scribe_feishu_cards_active", None)
     if active is None:
         active = {}
         if manager is not None:
             manager._scribe_feishu_cards_active = active
-    adapter_type, hooks = build_adapter(entry.adapter_factory, ctx.redact_text, display_name=display_name, active=active)
+    adapter_type, hooks = build_adapter(
+        entry.adapter_factory, ctx.redact_text,
+        display_name=display_name, active=active, multitask=multitask,
+    )
     kwargs = {field.name: getattr(entry, field.name) for field in dataclasses.fields(entry)
               if field.name not in {"source", "plugin_name", "adapter_factory"}}
     if ctx.register_platform(adapter_factory=adapter_type, **kwargs) is None:

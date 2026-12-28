@@ -1,0 +1,143 @@
+# Scribe 多任务归档：独立并行 + 聚合卡片
+
+## 目标与边界
+
+- 飞书私聊中带链接的普通文本消息（非 `/` 命令）不在 gateway 回合内直接运行，而是由插件登记为
+  **独立任务**；每条链接是一个 task，每条任务在独立 Hermes one-shot 会话子进程中执行，互不共享
+  上下文，也不会被后到消息 steer/redirect。
+- 同一会话只有一个**开放批次**（open batch）。批次接受新任务直到所有任务到达终态且静默
+  `finalize_grace_seconds` 后进入 finalize；finalize 开始后到达的新链接开启下一批次。同一批次
+  只创建 **1 张进度卡**（原地更新）和 **1 张结果卡**（只发送一次）。
+- 范围限定：仅 `feishu` 私聊（`intercept_scope: dm`）、已通过 gateway 授权、文本含 `http(s)` 链接、
+  非 `/` 或 `!` 开头。非链接消息、群聊、未授权用户与斜杠命令仍走原生 gateway 单轮；批次活跃时
+  插件会抑制该会话的单轮进度卡，避免同会话出现第二张卡。
+- 不改 Hermes core；全部逻辑在 `scribe-feishu-cards` 插件内（`pre_gateway_dispatch` + 适配器
+  `mt_*` 传输方法）。上线还需要 gateway 配置 `display.busy_input_mode: queue` 作为纵深保护，
+  让非链接的普通消息也不再 steer 当前回合。
+
+## 组件
+
+| 模块 | 作用 |
+|---|---|
+| `__init__.py` | 读取插件配置，创建 `Orchestrator`，注册 `pre_gateway_dispatch` 钩子与 `on_unload` 清理。 |
+| `src/multitask.py` | SQLite 任务/批次存储、URL 规范化去重、入口鉴权后拦截、持久队列、有界 `asyncio` worker pool、one-shot 子进程生命周期、重试/超时、卡片刷新循环、结果卡/附件投递、恢复。 |
+| `src/cards.py` | 新增聚合进度卡/结果卡 JSON 构建，沿用现有 CardKit 2.0 卡片与 30 KB 限制；保留原单轮卡片实现。 |
+| `src/adapter.py` | 包装官方飞书适配器，绑定 orchestrator；新增 `mt_create_card` / `mt_update_card` / `mt_send_card` / `mt_send_text` / `mt_send_document`，复用官方 `_client.cardkit`、`_send_raw_message`（带 `uuid_value` 幂等）、`send_document`。 |
+
+## 任务状态与持久化
+
+SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
+
+- `batches`：chat/thread、状态 `open/closing/closed`、progress_card_id/message_id/sequence/revision、
+  result_card_id/message_id/sequence/revision/sent/fallback、attachments_done。
+- `tasks`：batch_id、message_id、`source_key`、url/text、状态 `queued/running/done/reused/failed`、
+  attempts/recoveries、worker_pid、title/summary/md_path/html_path/error、`dedupe_of`、
+  `html_state`（`none/pending/sending/sent/failed/duplicate`）、worker 日志路径。
+
+幂等键：
+
+- 入站去重：`(chat_id, message_id, source_key)` 唯一；gateway 重放同一消息不会新建任务。
+- 同源去重：`normalize_source_key(url)` 对 X/Twitter status 统一为 `x:user:status_id`（忽略全部
+  query），其他 URL 去 fragment 与 `utm_*`/常见跟踪参数。同批次内后到同源链接成为别名任务
+  （`dedupe_of`），不启动第二个 worker，只复用首个任务结果，不重复上传 HTML 附件。
+- 跨批次/历史同源仍由 worker 的 `article-archival` `find_archive_source.py` 查重，命中即返回
+  `status=reused`（复用旧档）。
+
+## Worker 隔离与并发
+
+- 默认 worker 命令：`hermes -p <profile> -z <prompt>`；`<profile>` 从插件 profile home 推导或由
+  `worker_profile` 配置。子进程使用 `start_new_session=True`，拥有独立进程组；stdout 只读取最终
+  回复，不向任何飞书渠道发送。prompt 头部带 `SCRIBE-MULTITASK:<task_id>` 标记，进程崩溃恢复
+  时据此校验并终止残留进程。
+- `max_parallel`（默认 2）控制同时在跑的 worker 数；调度器按任务 id 顺序取 `queued` 任务，完成
+  回调后继续补位，因此支持乱序完成且顺序不丢失。
+- worker 最终回复必须包含结果 JSON 代码块（`status/title/summary/md_path/html_path/error`）；
+  解析器取末尾 JSON，校验状态和 `md_path` 真实存在；HTML 路径缺失或文件不存在会标记附件失败但
+  不丢归档结果。
+- 失败隔离：单任务异常/非零退出/超时（`worker_timeout_seconds`）只影响该任务；按
+  `max_retries` 指数退避重试，耗尽后该任务 `failed`，批次其余任务继续。超时会终止整个进程组。
+- 重试/重启幂等：重试再次走同一来源归档，worker 的 `find_archive_source.py` 会复用已写 Markdown；
+  进程重启时 `running` 任务回到 `queued`、`recoveries` 计数，若连续中断超过上限则标失败；
+  `sending` 附件在恢复时重试，可能产生至多一次重复附件（飞书发送接口无跨上传幂等键），但结果
+  卡会最终标注实发状态。
+
+## 批次边界与卡片
+
+- 批次在第一条链接到达时创建；活跃期间（`open`）到达的链接都并入同一批次并取消已排期的
+  finalize 定时器。所有任务终态后等待 `finalize_grace_seconds`（默认 2s）静默期；期间新链接
+  仍并入，静默期结束切换为 `closing`，此后到达的新链接开启新批次。
+- **聚合进度卡**：批次进度卡是 CardKit 实体卡，经 `mt_create_card` 创建后只发送一次消息；
+  之后所有状态变化经 `mt_update_card(card_id, sequence, payload)` 原地更新。更新按
+  `card_update_interval_seconds`（默认 0.4s）合并，内容以快照哈希去重（相同快照不发请求），
+  `sequence` 单调递增；进度卡按任务顺序显示 `⏳ 排队中 / 🔄 处理中 / ✅ 已完成 / ♻️ 复用旧档 /
+  ❌ 失败`、总数/各状态计数、用时；失败行带错误摘要，完成行带归档路径；超过 30 项或 30 KB
+  时折叠其余行，保证卡片不超限。
+- **聚合结果卡**：finalize 时创建并发送一次，汇总所有任务：计数（完成/复用旧档/失败/总数）、
+  每项标题、来源 URL（未成功项）、摘要、归档路径、失败错误、HTML 附件发送状态。结果卡也使用
+  CardKit 实体并原地更新：先发初始结果卡，HTML 附件投递后如有状态变化再更新同一结果卡的
+  附件计数/逐项状态；消息发送使用确定性 `uuid`（`uuid5(namespace, "result|batch_id")`），
+  创建/发送重试不会重复发第二条结果卡。
+- **HTML 附件与卡片关系**：结果卡是唯一聚合回执；HTML 阅读附件保持为独立飞书文件消息，
+  finalize 期间按任务顺序逐份通过官方 `send_document` 发送（仅 `done/reused` 且存在真实
+  HTML 文件；同源别名 `html_state=duplicate` 不重复发）。每份失败按 `attachment_retries` 重试，
+  最终失败写入结果卡对应行与附件计数（`失败 N`）。附件成功也不改变“一张聚合结果卡片”的
+  约束；卡片只做状态收拢。
+- **API 失败/限流**：CardKit 创建/更新、卡片消息发送、fallback 文本、附件上传都通过
+  `_retry_call` 重试（`card_api_retries` / `attachment_retries`，指数退避）。若 CardKit 整体
+  不可用（创建/发送都失败），结果降级为**一条**聚合文本回执（`mt_send_text`），任务与附件
+  仍继续投递，不静默丢失。
+
+## 配置
+
+```yaml
+plugins:
+  entries:
+    scribe-feishu-cards:
+      settings:
+        display_name: Scribe
+        enabled: true
+        intercept_scope: dm
+        max_parallel: 2
+        max_retries: 1
+        worker_timeout_seconds: 600
+        retry_backoff_seconds: 2
+        finalize_grace_seconds: 2
+        card_update_interval_seconds: 0.4
+        card_api_retries: 3
+        attachment_retries: 2
+        worker_bin: ""
+        worker_profile: ""
+display:
+  busy_input_mode: queue
+  platforms:
+    feishu:
+      tool_progress: 'off'
+      interim_assistant_messages: false
+      streaming: false
+      long_running_notifications: false
+```
+
+## 上线、回滚与风险
+
+- 上线顺序（需主人确认）：先在隔离 worktree 跑完 `tests/test_multitask.py` 与
+  `tests/verify.py`；备份 live 插件目录与 `config.yaml`；把插件目录切到新版本；添加上述配置
+  （`busy_input_mode: queue` + 新设置）；等待当前任务结束后 reload
+  `scribe-feishu-cards`/飞书适配器或 `hermes -p scribe gateway restart`。然后做一次**授权后的**
+  真实飞书测试（小批量 2 条），核对 `Delivering ... MEDIA` 日志、卡片编辑同一 card_id、结果卡一
+  条、附件数量；确认无误再用于 5 条待补发链接。
+- 回滚：恢复旧插件目录，删除 `multitask.sqlite3` 或保留供排查，恢复配置；`enabled: false` 可
+  立即关闭多任务拦截回到原单轮行为（但普通消息仍受 `busy_input_mode` 影响）。
+- 风险与限制：
+  - one-shot 子进程会以同 profile 并发访问 vault/缓存；不同来源写不同文件，但同一文章的
+    并发异 URL 去重仍依赖 worker 的 `find_archive_source.py`，极窄竞态下可能产生 `_2` 文件。
+  - 附件上传跨进程无天然幂等键；崩溃窗口可能重复一次文件（卡片幂等，不重复发卡）。
+  - 结果卡/CardKit 极端不可用时仅剩一条文本回执，HTML 仍作为文件消息发送。
+  - 多任务拦截仅覆盖含 URL 的私聊文本；非链接请求仍走原生单轮。
+  - 真实 worker 为 `hermes -p scribe -z` 独立会话，会消耗额外模型/API 配额；并行度受
+    `max_parallel` 限制。
+
+## 与 5 条待归档链接的关系
+
+本设计只解决防复发与聚合回执，不自动补发。之前 5 条链接需在主人确认后按原 Item 32 的恢复方案
+执行：新批次分别提交 5 条链接（第 3 条复用已落盘 HTML、第 5 条复用 12-25 旧档，其余 3 条重新
+归档），由聚合卡片收拢为一张进度卡 + 一张结果卡，并按结果卡顺序发送 HTML 附件。
