@@ -279,7 +279,8 @@ def progress_actions(current, previous):
 
 
 def _result_header(display_name):
-    return {"title": plain(display_name)}
+    # Same header template as a done progress card, but without status tag or status-dependent color.
+    return {"title": plain(display_name), "template": STATUS["done"][1]}
 
 
 def result_card(content, *, display_name=DEFAULT_DISPLAY_NAME):
@@ -448,7 +449,10 @@ def _result_row(task, summary_limit, path_limit, *, show_index=True, labels=DEFA
 
 
 def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME, labels=DEFAULT_LABELS):
-    """Clean result card: no global totals, attachment summary or status tag in the header."""
+    """Clean result card: no global totals, attachment summary or status tag in the header.
+
+    The header uses the same fixed green template as a done progress card, without status text tags.
+    """
     _, counts = _batch_counts(snapshot)
     tasks = snapshot.get("tasks", [])
     show_index = len(tasks) > 1
