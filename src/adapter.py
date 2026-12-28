@@ -67,6 +67,9 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
     active = {} if active is None else active
     final_turn = ContextVar("scribe_feishu_result", default=None)
 
+    def _orchestrator():
+        return multitask.get("orchestrator") if isinstance(multitask, dict) else None
+
     def _current_card():
         if bound_session_env("HERMES_SESSION_PLATFORM") == "feishu":
             return active.get((bound_session_env("HERMES_SESSION_CHAT_ID"),
@@ -113,7 +116,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                     await self._run_blocking(_cardkit)
                 if isinstance(multitask, dict):
                     multitask["adapter"] = self
-                    orchestrator = multitask.get("orchestrator")
+                    orchestrator = _orchestrator()
                     if orchestrator is not None:
                         try:
                             await orchestrator.bind_adapter(self)
@@ -125,7 +128,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             if isinstance(multitask, dict):
                 if multitask.get("adapter") is self:
                     multitask.pop("adapter", None)
-                orchestrator = multitask.get("orchestrator")
+                orchestrator = _orchestrator()
                 if orchestrator is not None:
                     with suppress(Exception):
                         orchestrator.unbind_adapter(self)
@@ -137,13 +140,23 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                     state.task.cancel()
             await super().disconnect()
 
-        # ── Aggregated batch-card transport (used by src/multitask.py) ──
-        async def mt_create_card(self, payload):
+        async def _create_card_entity(self, payload):
             ck = await self._run_blocking(_cardkit)
             body = ck.CreateCardRequestBody.builder().type("card_json").data(_json(payload)).build()
             request = ck.CreateCardRequest.builder().request_body(body).build()
             response = await self._run_blocking(self._client.cardkit.v1.card.create, request)
-            card_id = self._extract_response_field(response, "card_id")
+            return response, self._extract_response_field(response, "card_id")
+
+        async def _replace_card_entity(self, card_id, sequence, payload):
+            ck = await self._run_blocking(_cardkit)
+            card = ck.Card.builder().type("card_json").data(_json(payload)).build()
+            body = ck.UpdateCardRequestBody.builder().sequence(sequence).card(card).build()
+            request = ck.UpdateCardRequest.builder().card_id(card_id).request_body(body).build()
+            return await self._run_blocking(self._client.cardkit.v1.card.update, request)
+
+        # ── Aggregated batch-card transport (used by src/multitask.py) ──
+        async def mt_create_card(self, payload):
+            response, card_id = await self._create_card_entity(payload)
             if not card_id:
                 raise RuntimeError(
                     f"aggregate card create rejected (code={getattr(response, 'code', None)})"
@@ -151,11 +164,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             return str(card_id)
 
         async def mt_update_card(self, card_id, sequence, payload):
-            ck = await self._run_blocking(_cardkit)
-            card = ck.Card.builder().type("card_json").data(_json(payload)).build()
-            body = ck.UpdateCardRequestBody.builder().sequence(sequence).card(card).build()
-            request = ck.UpdateCardRequest.builder().card_id(card_id).request_body(body).build()
-            response = await self._run_blocking(self._client.cardkit.v1.card.update, request)
+            response = await self._replace_card_entity(card_id, sequence, payload)
             if not self._response_succeeded(response):
                 raise RuntimeError(
                     f"aggregate card update rejected (code={getattr(response, 'code', None)})"
@@ -180,13 +189,12 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             await super().on_processing_start(event)
             if event.source.chat_type != "dm" or not event.message_id:
                 return
-            if isinstance(multitask, dict):
-                orchestrator = multitask.get("orchestrator")
-                if orchestrator is not None and (
-                    orchestrator.has_active_batch(event.source.chat_id)
-                    or orchestrator.is_multitask_candidate(event)
-                ):
-                    return
+            orchestrator = _orchestrator()
+            if orchestrator is not None and (
+                orchestrator.has_active_batch(event.source.chat_id)
+                or orchestrator.is_multitask_candidate(event)
+            ):
+                return
             if str(event.text or "").lstrip().startswith(("/", self.typed_command_prefix or "!")):
                 return
             key = event.source.chat_id, event.message_id
@@ -277,13 +285,8 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             return self._finalize_send_result(response, "Scribe card send failed")
 
         async def _open_progress(self, state):
-            ck = await self._run_blocking(_cardkit)
             snapshot = state.progress.presentation()
-            payload = _json(process_card(snapshot, display_name=display_name))
-            body = ck.CreateCardRequestBody.builder().type("card_json").data(payload).build()
-            request = ck.CreateCardRequest.builder().request_body(body).build()
-            response = await self._run_blocking(self._client.cardkit.v1.card.create, request)
-            card_id = self._extract_response_field(response, "card_id")
+            response, card_id = await self._create_card_entity(process_card(snapshot, display_name=display_name))
             if not card_id:
                 logger.warning("Scribe progress card creation rejected (code=%s)", getattr(response, "code", None))
                 return False
@@ -303,21 +306,16 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             if previous is None or snapshot == previous:
                 return
             state.sequence += 1
-            card_service = self._client.cardkit.v1.card
             if snapshot.status != previous.status:
-                ck = await self._run_blocking(_cardkit)
                 # Component updates can't change the native header template or its status tag.
-                payload = _json(process_card(snapshot, display_name=display_name))
-                card = ck.Card.builder().type("card_json").data(payload).build()
-                body = ck.UpdateCardRequestBody.builder().sequence(state.sequence).card(card).build()
-                request = ck.UpdateCardRequest.builder().card_id(state.card_id).request_body(body).build()
-                response = await self._run_blocking(card_service.update, request)
+                response = await self._replace_card_entity(
+                    state.card_id, state.sequence, process_card(snapshot, display_name=display_name))
             else:
                 ck = await self._run_blocking(_cardkit)
                 actions = progress_actions(snapshot, previous)
                 body = ck.BatchUpdateCardRequestBody.builder().sequence(state.sequence).actions(_json(actions)).build()
                 request = ck.BatchUpdateCardRequest.builder().card_id(state.card_id).request_body(body).build()
-                response = await self._run_blocking(card_service.batch_update, request)
+                response = await self._run_blocking(self._client.cardkit.v1.card.batch_update, request)
             if self._response_succeeded(response):
                 state.displayed = snapshot
             else:

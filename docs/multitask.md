@@ -77,26 +77,33 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL，`PRAGMA use
   仍并入，静默期结束切换为 `closing`（此后到达的新链接开启新批次并在旧批结果卡后生成自己的
   一对卡片）；同一 message_id 重放只走幂等去重，不取消已排期的 finalize。
 - **聚合进度卡（与单轮卡同一形状）**：批次进度卡沿用单轮 `process_card` 的 CardKit 结构：
-  头部状态标签（执行中/已完成/未完成等 `STATUS` 语义）、顶部 `summary` 行、默认折叠的
-  `history_panel`（标题 `N 步`，保留 `RECENT_STEPS=40` 步与 `PROGRESS_ROW_BYTES=27_000`
-  字节边界及“有 N 步超出卡片展示范围”提示）。顶部 `summary` 行极简：先 `elapsed`（`time_outlined`
-  图标 + 用时），后面紧接 `progress_count`（`edit-discription_outlined` 记事本+笔图标 + `已完成任务数/总任务数`，
-  分子=done+reused，失败不计入；状态标签仍按原逻辑表达执行中/已完成/未完成）。进度卡**不显示
-  逐 task 列表/不显示任务 URL**，仅保留顶部摘要和默认折叠的历史面板；折叠历史只包含 worker
-  实际执行的工具操作步骤（技能/读取/搜索/网页/浏览器/写入/终端等，按发生时间汇总，图标+动作→目标+
-  状态，受 40 步/27KB 约束），不含排队或 task 状态生命周期文案；标题/状态只在结果卡逐任务区展示。每批只创建 1 张这样的进度卡
-  （同一 card_id 经 `mt_update_card` 原地更新，sequence 单调、快照哈希去重、0.4s 防抖），
-  绝不另建旧单轮进度卡。
-- **聚合结果卡**：finalize 时创建并发送一次，汇总所有任务：计数（完成/复用旧档/失败/总数）、
-  每项标题、来源 URL（未成功项）、摘要、归档路径、失败错误、HTML 附件发送状态。结果卡也使用
-  CardKit 实体并原地更新：先发初始结果卡，HTML 附件投递后如有状态变化再更新同一结果卡的
-  附件计数/逐项状态；消息发送使用确定性 `uuid`（含 batch_id 与 batch.created_at 批次世代时间戳），
-  同批次重试/重启不会重复发卡，清空 SQLite 后 batch_id 复用也不会撞上飞书 1 小时 uuid 去重窗口。
+  头部状态标签（执行中/已完成/未完成等 `STATUS` 语义）、顶部 `summary` 行、独立的可见
+  `latest` 当前执行行、默认折叠的 `history_panel`（标题 `N 步`，保留 `RECENT_STEPS=40` 步与
+  `PROGRESS_ROW_BYTES=27_000` 字节边界及“有 N 步超出卡片展示范围”提示）。顶部 `summary` 行：
+  `elapsed`（`time_outlined` 图标 + 用时）；仅当批次总任务数 > 1 时追加 `progress_count`
+  （`edit-discription_outlined` 记事本+笔图标 + `已完成任务数/总任务数`，分子=done+reused，失败不计入），
+  **单任务批次（total == 1）整块隐藏 `progress_count`**。
+- **当前执行行（`latest`，不折叠）**：基于真实 worker stream-json 工具事件，显示最新一条
+  `status='running'` 的工具步骤；没有 running 步骤时显示最新一条工具步骤（完成/失败）；没有任何工具
+  事件时显示自然占位（活跃中 `正在开始`，终态 `暂无工具步骤`），不伪造命令。带工具 icon、脱敏后的
+  `动作 → 目标` 和状态后缀（运行中/完成/失败）；多 task 并发时优先最近的 running 工具，其次最新工具。
+  历史面板仍保留完整最近工具步骤（最多 40 步/27KB），不含排队或 task 状态生命周期文案。
+  进度卡**不显示逐 task 列表/不显示任务 URL**；每批只创建 1 张这样的进度卡（同一 card_id 经
+  `mt_update_card` 原地更新，sequence 单调、快照哈希去重、0.4s 防抖），绝不另建旧单轮进度卡。
+- **聚合结果卡（干净标题，无全局汇总）**：finalize 时创建并发送一次，仅保留逐任务结果行
+  （每项标题/状态、来源 URL 未成功项、摘要、归档路径、失败错误、每项自己的 HTML 附件状态行）。
+  结果卡 header 只有干净的 `display_name` 标题，**不显示「已完成 N 项/部分失败/失败」状态标签，
+  也不带 header 颜色状态**（单轮普通结果卡同样为干净标题、无状态标签/模板）；全局的
+  「共 N 项 · 完成… · 用时…」汇总行和全局「HTML 附件：共 N 份…」统计行全部移除。任务为空时显示
+  「暂无任务结果」占位。结果卡也使用 CardKit 实体并原地更新：先发初始结果卡，HTML 附件投递后如有
+  状态变化再更新同一结果卡的逐项状态；消息发送使用确定性 `uuid`（含 batch_id 与
+  batch.created_at 批次世代时间戳），同批次重试/重启不会重复发卡，清空 SQLite 后 batch_id 复用也
+  不会撞上飞书 1 小时 uuid 去重窗口。
 - **HTML 附件与卡片关系**：结果卡是唯一聚合回执；HTML 阅读附件保持为独立飞书文件消息，
   finalize 期间按任务顺序逐份通过官方 `send_document` 发送（仅 `done/reused` 且存在真实
   HTML 文件；同源别名 `html_state=duplicate` 不重复发）。每份失败按 `attachment_retries` 重试，
-  最终失败写入结果卡对应行与附件计数（`失败 N`）。附件成功也不改变“一张聚合结果卡片”的
-  约束；卡片只做状态收拢。
+  最终失败只写入结果卡对应任务行（`附件：发送失败 — …`），不再有全局附件计数行。附件成功也不改变
+  “一张聚合结果卡片”的约束；卡片只做状态收拢。
 - **API 失败/限流**：CardKit 创建/更新、卡片消息发送、fallback 文本、附件上传都通过
   `_retry_call` 重试（`card_api_retries` / `attachment_retries`，指数退避）。若 CardKit 整体
   不可用（创建/发送都失败），结果降级为**一条**聚合文本回执（`mt_send_text`），任务与附件

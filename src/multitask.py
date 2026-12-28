@@ -37,7 +37,6 @@ X_STATUS_RE = re.compile(
 TRACKING_KEYS = {"fbclid", "gclid", "igshid", "mc_cid", "mc_eid", "ref_src", "ref_url"}
 UUID_NAMESPACE = uuid.UUID("7a0d23d6-6f1e-4e5f-9a0b-7a8f4f3c2d11")
 
-TASK_ACTIVE = ("queued", "running")
 TASK_TERMINAL = ("done", "reused", "failed")
 SCHEMA_VERSION = 1
 STREAM_EVENT_TYPES = {"system", "text", "tool_use", "tool_result", "result"}
@@ -549,23 +548,18 @@ class Orchestrator:
                         "AND status='running' AND (text=? OR text LIKE ?) ORDER BY id DESC LIMIT 1",
                         (batch_id, task_id, label, label + " → %"),
                     ).fetchone()
-            if phase == "start":
-                if call_id:
+            if phase == "end" and existing is not None:
+                # Keep the start target; if a result arrived without a start, record a useful target fallback.
+                conn.execute("UPDATE task_events SET status=? WHERE id=?", (status, existing["id"]))
+            else:
+                if phase == "start" and call_id:
                     prior = conn.execute(
                         "SELECT id FROM task_events WHERE batch_id=? AND task_id=? AND call_id=? AND kind='tool' LIMIT 1",
                         (batch_id, task_id, call_id),
                     ).fetchone()
                     if prior is not None:
-                        conn.commit(); return
-                conn.execute(
-                    "INSERT INTO task_events(batch_id, task_id, kind, status, icon, call_id, text, created_at) "
-                    "VALUES(?,?,'tool',?,?,?,?,?)",
-                    (batch_id, task_id, status, icon, call_id, text, now),
-                )
-            elif existing is not None:
-                # Keep the start target; if a result arrived without a start, record a useful target fallback.
-                conn.execute("UPDATE task_events SET status=? WHERE id=?", (status, existing["id"]))
-            else:
+                        conn.commit()
+                        return
                 conn.execute(
                     "INSERT INTO task_events(batch_id, task_id, kind, status, icon, call_id, text, created_at) "
                     "VALUES(?,?,'tool',?,?,?,?,?)",
@@ -748,12 +742,10 @@ class Orchestrator:
             if not chat_id or not message_id:
                 return None
             session_key = str(getattr(event, "session_key", "") or "")
-            source_dict = source.to_dict() if hasattr(source, "to_dict") else None
             result = self.enqueue_text(
                 chat_id, text, message_id,
                 thread_id=getattr(source, "thread_id", None),
                 session_key=session_key or None,
-                source=source_dict,
             )
             if not result:
                 return None
@@ -770,7 +762,6 @@ class Orchestrator:
         *,
         thread_id: Optional[str] = None,
         session_key: Optional[str] = None,
-        source: Optional[dict[str, Any]] = None,
     ) -> Optional[dict[str, Any]]:
         urls = extract_urls(text)
         if not urls:
@@ -845,12 +836,6 @@ class Orchestrator:
         handle = self._finalize_handles.pop(batch_id, None)
         if handle:
             handle.cancel()
-
-    def _worker_prompt_and_run(self, task: sqlite3.Row) -> tuple[str, Awaitable[dict[str, Any]]]:
-        prompt = build_worker_prompt(dict(task))
-        if self._runner is not None:
-            return prompt, self._runner(dict(task), prompt)
-        return prompt, self._spawn_worker_subprocess(task, prompt)
 
     async def _spawn_worker_subprocess(self, task: sqlite3.Row, prompt: str) -> dict[str, Any]:
         binary = self.settings["worker_bin"] or _find_hermes_bin()
@@ -1112,7 +1097,9 @@ class Orchestrator:
         tid = int(task["id"])
         batch_id = int(task["batch_id"])
         try:
-            prompt, result_awaitable = self._worker_prompt_and_run(task)  # type: ignore[arg-type]
+            prompt = build_worker_prompt(dict(task))
+            result_awaitable = (self._runner(dict(task), prompt) if self._runner is not None
+                                else self._spawn_worker_subprocess(task, prompt))  # type: ignore[arg-type]
             result = await asyncio.wait_for(result_awaitable, timeout=float(self.settings["worker_timeout_seconds"]))
             stdout = str(result.get("stdout") or "")
             stderr = str(result.get("stderr") or "")
@@ -1153,23 +1140,18 @@ class Orchestrator:
         now = _now()
         status = parsed["status"]
         with self._connect() as conn:
+            error_text = ""
             if status == "failed":
                 error_text = parsed["error"] or "worker 报告失败"
+            else:
+                md_path = _clean_path(parsed["md_path"])
+                html_path = _clean_path(parsed["html_path"])
+                if not md_path or not Path(md_path).is_file():
+                    error_text = f"归档结果缺少存在的 Markdown：{md_path or '空'}"
+            if error_text:
                 conn.execute(
                     "UPDATE tasks SET status='failed', result_kind='failed', title=?, summary=?, error=?, "
                     "html_state='none', log_path=?, finished_at=?, updated_at=? WHERE id=?",
-                    (parsed["title"], parsed["summary"], error_text,
-                     log_path, now, now, tid),
-                )
-                conn.commit()
-                return
-            md_path = _clean_path(parsed["md_path"])
-            html_path = _clean_path(parsed["html_path"])
-            if not md_path or not Path(md_path).is_file():
-                error_text = f"归档结果缺少存在的 Markdown：{md_path or '空'}"
-                conn.execute(
-                    "UPDATE tasks SET status='failed', result_kind='failed', title=?, summary=?, "
-                    "error=?, html_state='none', log_path=?, finished_at=?, updated_at=? WHERE id=?",
                     (parsed["title"], parsed["summary"], error_text,
                      log_path, now, now, tid),
                 )
@@ -1220,7 +1202,7 @@ class Orchestrator:
         self._pump()
 
     # ── snapshots and cards ──────────────────────────────────────────────
-    def _session_elapsed(self, batch: sqlite3.Row, tasks: list[sqlite3.Row]) -> float:
+    def _session_elapsed(self, batch: sqlite3.Row) -> float:
         end = batch["closed_at"] or _now()
         return max(0.0, float(end) - float(batch["created_at"]))
 
@@ -1247,10 +1229,17 @@ class Orchestrator:
                 "ORDER BY id DESC LIMIT ?",
                 (batch_id, RECENT_STEPS),
             ).fetchall()
+            latest_row = conn.execute(
+                "SELECT kind, status, icon, text FROM task_events WHERE batch_id=? AND kind='tool' "
+                "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, id DESC LIMIT 1",
+                (batch_id,),
+            ).fetchone()
         events = [
             {"kind": row["kind"], "status": row["status"], "icon": row["icon"], "text": row["text"]}
             for row in reversed(event_rows)
         ]
+        latest_step = ({"kind": latest_row["kind"], "status": latest_row["status"],
+                        "icon": latest_row["icon"], "text": latest_row["text"]} if latest_row else None)
         rows = []
         for index, task in enumerate(tasks, 1):
             rows.append({
@@ -1285,10 +1274,11 @@ class Orchestrator:
                 attachments["pending"] += 1
         return {
             "batch_id": batch_id,
-            "elapsed": self._session_elapsed(batch, tasks),
+            "elapsed": self._session_elapsed(batch),
             "total": len(rows),
             "tasks": rows,
             "steps": events,
+            "latest_step": latest_step,
             "total_steps": max(event_total, len(events)),
             "attachments": attachments,
         }

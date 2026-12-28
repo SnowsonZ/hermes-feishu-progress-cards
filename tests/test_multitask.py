@@ -1,217 +1,23 @@
 """Offline tests for Scribe multi-task batching, aggregated cards and recovery.
 
-Run with: python tests/test_multitask.py
+Run with: python3 tests/test_multitask.py
 Uses only stdlib + the plugin's own modules; Feishu is a local fake transport.
 """
 
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import os
-import stat
-import sys
-import tempfile
+import sqlite3
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def load_package():
-    spec = importlib.util.spec_from_file_location(
-        "scribe_cards",
-        ROOT / "src" / "__init__.py",
-        submodule_search_locations=[str(ROOT / "src")],
-    )
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["scribe_cards"] = module
-    spec.loader.exec_module(module)
-    from scribe_cards import cards, multitask  # type: ignore
-    return cards, multitask
-
-
-cards, multitask = load_package()
-Orchestrator = multitask.Orchestrator
-
-
-class Response:
-    def __init__(self, success=True, message_id=None, error=None):
-        self.success = success
-        self.message_id = message_id
-        self.error = error
-
-
-class FakeTransport:
-    def __init__(self):
-        self.cards = {}
-        self.create_calls = []
-        self.update_calls = []
-        self.sent_messages = []
-        self.sent_texts = []
-        self.sent_documents = []
-        self.fail_create = 0
-        self.fail_update_queue = []
-        self.fail_documents = {}
-        self.sent_uuids = {}
-        self._counter = 0
-
-    async def mt_create_card(self, payload):
-        if self.fail_create > 0:
-            self.fail_create -= 1
-            raise RuntimeError("feishu 429 rate limited")
-        self._counter += 1
-        card_id = f"card-{self._counter}"
-        self.cards[card_id] = {"initial": payload, "updates": [], "sequence": 0, "messages": 0}
-        self.create_calls.append((card_id, payload))
-        return card_id
-
-    async def mt_update_card(self, card_id, sequence, payload):
-        if self.fail_update_queue:
-            action = self.fail_update_queue.pop(0)
-            if action == "fail":
-                raise RuntimeError("feishu 99991400 rate limited")
-        state = self.cards[card_id]
-        assert sequence > state["sequence"], (card_id, sequence, state["sequence"])
-        state["sequence"] = sequence
-        state["updates"].append((sequence, payload))
-        self.update_calls.append((card_id, sequence, payload))
-        return True
-
-    async def mt_send_card(self, chat_id, card_id, *, metadata=None, uuid_value=None):
-        if uuid_value and uuid_value in self.sent_uuids:
-            existing = self.sent_uuids[uuid_value]
-            return Response(True, existing)
-        self._counter += 1
-        message_id = f"msg-{self._counter}"
-        self.cards[card_id]["messages"] += 1
-        self.sent_messages.append({
-            "chat_id": chat_id, "card_id": card_id, "metadata": metadata,
-            "uuid": uuid_value, "message_id": message_id,
-        })
-        if uuid_value:
-            self.sent_uuids[uuid_value] = message_id
-        return Response(True, message_id)
-
-    async def mt_send_text(self, chat_id, content, *, metadata=None):
-        self.sent_texts.append({"chat_id": chat_id, "content": content, "metadata": metadata})
-        return Response(True, f"text-{len(self.sent_texts)}")
-
-    async def mt_send_document(self, chat_id, file_path, *, metadata=None):
-        remaining = int(self.fail_documents.get(file_path, 0))
-        if remaining > 0:
-            self.fail_documents[file_path] = remaining - 1
-            return Response(False, error="upload failed (mock)")
-        self.sent_documents.append({"chat_id": chat_id, "path": file_path, "metadata": metadata})
-        return Response(True, f"doc-{len(self.sent_documents)}")
-
-
-class FakeSource:
-    def __init__(self, chat_id="chat-1", chat_type="dm", platform="feishu"):
-        self.platform = platform
-        self.chat_id = chat_id
-        self.chat_type = chat_type
-        self.thread_id = None
-        self.user_id = "user-1"
-
-    def to_dict(self):
-        return {"platform": str(self.platform), "chat_id": self.chat_id, "chat_type": self.chat_type}
-
-
-class FakeGateway:
-    def __init__(self, authorized=True):
-        self.authorized = authorized
-
-    def _is_user_authorized_for_source(self, source):
-        return self.authorized
-
-
-def make_event(text, message_id="m-1", chat_id="chat-1", chat_type="dm", platform="feishu"):
-    return SimpleNamespace(
-        source=FakeSource(chat_id=chat_id, chat_type=chat_type, platform=platform),
-        text=text, message_id=message_id, internal=False,
-    )
-
-
-def make_orchestrator(tmp: Path, *, runner=None, transport=None, **settings):
-    defaults = {
-        "max_retries": 1,
-        "worker_timeout_seconds": 5.0,
-        "retry_backoff_seconds": 0.0,
-        "finalize_grace_seconds": 0.08,
-        "card_update_interval_seconds": 0.01,
-        "card_api_retries": 3,
-        "attachment_retries": 1,
-    }
-    defaults.update(settings)
-    return Orchestrator(
-        tmp / "data",
-        settings=defaults,
-        runner=runner,
-        transport=transport,
-        display_name="Scribe",
-        profile_home=tmp / "profile",
-    )
-
-
-async def wait_until(predicate, timeout=5.0, interval=0.01):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = predicate()
-        if asyncio.iscoroutine(value):
-            value = await value
-        if value:
-            return value
-        await asyncio.sleep(interval)
-    raise AssertionError("timed out waiting for condition")
-
-
-def make_files(tmp: Path, name: str):
-    archive = tmp / "vault" / "knowledge" / "Archive" / "2026-12-28"
-    assets = archive / "assets" / name
-    assets.mkdir(parents=True, exist_ok=True)
-    md = archive / f"{name}.md"
-    html = assets / f"{name}.html"
-    md.write_text(f"# {name}\n", encoding="utf-8")
-    html.write_text(f"<html><body>{name}</body></html>", encoding="utf-8")
-    return str(md), str(html)
-
-
-def success_output(status, title, md, html, summary="核心摘要"):
-    payload = {
-        "status": status, "title": title, "summary": summary,
-        "md_path": md, "html_path": html, "error": "",
-    }
-    return "完成。\n```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```\n"
-
-
-def _query(orch, sql, params=()):
-    import sqlite3
-
-    conn = sqlite3.connect(orch.db_path)
-    try:
-        conn.row_factory = sqlite3.Row
-        return conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
-
-
-async def fetch_batch(orch, batch_id):
-    rows = _query(orch, "SELECT * FROM batches WHERE id=?", (batch_id,))
-    return rows[0] if rows else None
-
-
-async def fetch_tasks(orch, batch_id):
-    return _query(orch, "SELECT * FROM tasks WHERE batch_id=? ORDER BY id", (batch_id,))
-
-
-async def wait_closed(orch, batch_id, timeout=6.0):
-    async def is_closed():
-        return (await fetch_batch(orch, batch_id))["status"] == "closed"
-    await wait_until(is_closed, timeout=timeout)
-
+from support import (
+    FakeGateway, FakeTransport, Orchestrator, _query, bound_orchestrator, cards, fetch_batch,
+    fetch_tasks, make_event, make_files, make_orchestrator, multitask, prepare_fake_hermes,
+    success_output, success_runner, tempdir, wait_closed, wait_until,
+)
 
 ALL_URLS = [
     "https://x.com/real3720/status/2137171320094003424?2A=baSf&s=20",
@@ -236,9 +42,7 @@ async def test_helpers():
 
 
 async def test_concurrent_batch_and_cards():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         active = 0
         max_active = 0
         started = []
@@ -255,14 +59,12 @@ async def test_concurrent_batch_and_cards():
             md, html = files[task["url"]]
             return {"returncode": 0, "stdout": success_output("done", f"标题{ALL_URLS.index(task['url']) + 1}", md, html), "stderr": ""}
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=2)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=2)
         gateway = FakeGateway()
         batch_ids = set()
         for index, url in enumerate(ALL_URLS):
             hook = await orch.pre_dispatch(make_event(f"归档 {url}", message_id=f"m-{index}"), gateway)
             assert hook and hook["action"] == "skip", hook
-            import sqlite3
             with sqlite3.connect(orch.db_path) as conn:
                 batch_ids.add(conn.execute("SELECT batch_id FROM tasks WHERE message_id=?", (f"m-{index}",)).fetchone()[0])
         assert len(batch_ids) == 1
@@ -285,7 +87,7 @@ async def test_concurrent_batch_and_cards():
         assert final_progress["header"]["text_tag_list"][0]["text"]["content"] == "已完成"
         assert final_progress["header"]["template"] == "green"
         body_elements = final_progress["body"]["elements"][0]["columns"][0]["elements"]
-        assert [e.get("element_id") for e in body_elements] == ["summary", "history_panel"], body_elements
+        assert [e.get("element_id") for e in body_elements] == ["summary", "latest", "history_panel"], body_elements
         assert '"element_id": "tasks"' not in fp_text
         for url in ALL_URLS:
             assert url not in fp_text  # no per-task list / URL list on the progress card
@@ -300,19 +102,21 @@ async def test_concurrent_batch_and_cards():
         assert count["element_id"] == "progress_count" and count["content"] == "5/5"
         assert count["icon"] == {"tag": "standard_icon", "token": "edit-discription_outlined", "color": "grey"}
         assert count["text_size"] == "notation"
-        panel = body_elements[1]
+        panel = body_elements[2]
         assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
         header_title = panel["header"]["title"]["content"]
         assert header_title.endswith(" 步"), header_title
         # Injected legacy runners produce no tool events: no lifecycle events leak into history.
         for lifecycle_text in ("已排队", "开始处理", "进程恢复", "将重试", "同源复用", "未完成："):
             assert lifecycle_text not in fp_text, lifecycle_text
-        result_payload = transport.cards[result_card]["updates"][-1][1]
+        result_payload = transport.latest_payload(result_card)
         text = json.dumps(result_payload, ensure_ascii=False)
-        assert "共 5 项" in text and "完成 5" in text and "失败 0" in text, text
+        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+        assert "text_tag_list" not in result_payload["header"] and "template" not in result_payload["header"]
+        assert "共 5 项" not in text and "HTML 附件：" not in text and "已完成 5 项" not in text
         for i in range(1, 6):
             assert f"标题{i}" in text
-        assert "已发送 5" in text
+        assert "已发送 5" not in text and text.count("附件：已发送") == 5
         updates = transport.cards[progress_card]["updates"]
         assert len(updates) >= 2
         counts_seen = [_progress_count_from_card(transport.cards[progress_card]["initial"])]
@@ -328,23 +132,15 @@ async def test_concurrent_batch_and_cards():
 
 
 async def test_mixed_multi_target_single_message():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         prompts = {}
 
-        async def runner(task, prompt):
-            prompts[task["url"]] = prompt
-            md, html = make_files(tmp, f"mix-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", f"混合{task['id']}", md, html), "stderr": ""}
+        runner = success_runner(tmp, prefix="mix", title=lambda task: f"混合{task['id']}", prompts=prompts)
 
         # Adjacent Chinese prose without spaces, newlines, Chinese/ASCII punctuation, duplicates.
         text = (
-            "帮我归档这五篇：1、https://x.com/real3720/status/2137171320094003424?2A=baSf&s=20，"
-            "2）https://x.com/satyanadella/status/2137211713187713495?WB=5nmltTCPgD92BZBdY6I"
-            "\n3 重点读 https://x.com/satyanadella/status/2134674194805731805?2N=9mbBksxEvqqjT5og2PM"
-            "；4)https://x.com/McDonaghMatthew/status/2136821054131646796?2A=KNt5FBLOfLC50gXPnMw"
-            "，5、https://x.com/Shijie_MiniMax/status/2135958034560291222?Ob=1Q4jiHXrqK2L-qSzAwg。"
+            f"帮我归档这五篇：1、{ALL_URLS[0]}，2）{ALL_URLS[1]}"
+            f"\n3 重点读 {ALL_URLS[2]}；4){ALL_URLS[3]}，5、{ALL_URLS[4]}。"
             "重复别名：https://twitter.com/real3720/status/2137171320094003424?utm_source=test"
             "相邻无空格：归档https://example.com/path/one和https://example.com/path/two请处理"
         )
@@ -353,8 +149,7 @@ async def test_mixed_multi_target_single_message():
         assert "https://example.com/path/one" in extracted and "https://example.com/path/two" in extracted
         assert multitask.extract_urls("看https://example.com/中文说明") == ["https://example.com/"]
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=6)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=6)
         gateway = FakeGateway()
         res = await orch.pre_dispatch(make_event(text, message_id="m-mixed"), gateway)
         assert res["action"] == "skip"
@@ -394,9 +189,7 @@ async def test_mixed_multi_target_single_message():
 
 
 async def test_insert_while_running_and_grace_boundary():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         gate = asyncio.Event()
         active = 0
         max_active = 0
@@ -417,8 +210,7 @@ async def test_insert_while_running_and_grace_boundary():
             md, html = make_files(tmp, f"ins-{task['id']}")
             return {"returncode": 0, "stdout": success_output("done", f"插入{task['id']}", md, html), "stderr": ""}
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1)
         gateway = FakeGateway()
         await orch.pre_dispatch(make_event("归档 https://example.com/slow-1", message_id="m-1"), gateway)
         await wait_until(lambda: len(order) == 1)
@@ -452,21 +244,15 @@ async def test_insert_while_running_and_grace_boundary():
             assert f"插入{i}" in result_text
         await orch.stop()
 
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         transport = FakeTransport()
 
-        async def fast(task, prompt):
-            md, html = make_files(tmp, f"grace-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", f"宽限{task['id']}", md, html), "stderr": ""}
-
-        orch = make_orchestrator(tmp, runner=fast, transport=transport, max_parallel=2,
-                                 finalize_grace_seconds=0.4)
-        await orch.bind_adapter(transport)
+        fast = success_runner(tmp, prefix="grace", title=lambda task: f"宽限{task['id']}")
+        orch, transport = await bound_orchestrator(
+            tmp, runner=fast, transport=transport, max_parallel=2, finalize_grace_seconds=0.4)
         gateway = FakeGateway()
         await orch.pre_dispatch(make_event("https://example.com/grace-1", message_id="g-1"), gateway)
         # Wait until task 1 is terminal while batch is still in grace (open, result not sent).
-        await wait_until(lambda: False) if False else None
         async def terminal_open():
             tasks = await fetch_tasks(orch, 1)
             batch = await fetch_batch(orch, 1)
@@ -476,7 +262,7 @@ async def test_insert_while_running_and_grace_boundary():
         r = await orch.pre_dispatch(make_event("宽限期内追加 https://example.com/grace-2", message_id="g-2"), gateway)
         assert r["action"] == "skip" and "batch=1" in r["reason"], r
         await wait_closed(orch, 1)
-        await wait_until(lambda: len(transport.sent_documents) == 2)
+        await transport.wait_documents(2)
         tasks = await fetch_tasks(orch, 1)
         assert len(tasks) == 2 and all(t["batch_id"] == 1 for t in tasks)
         assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
@@ -484,12 +270,9 @@ async def test_insert_while_running_and_grace_boundary():
         transport2 = FakeTransport()
         tmp2 = tmp / "replay"
         tmp2.mkdir()
-        async def fast2(task, prompt):
-            md, html = make_files(tmp2, f"replay-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", "重放", md, html), "stderr": ""}
-        orch2 = make_orchestrator(tmp2, runner=fast2, transport=transport2, max_parallel=1,
-                                  finalize_grace_seconds=0.25)
-        await orch2.bind_adapter(transport2)
+        fast2 = success_runner(tmp2, prefix="replay", title="重放")
+        orch2, transport2 = await bound_orchestrator(
+            tmp2, runner=fast2, transport=transport2, max_parallel=1, finalize_grace_seconds=0.25)
         await orch2.pre_dispatch(make_event("https://example.com/replay-1", message_id="r-1"), gateway)
         async def terminal_open2():
             tasks = await fetch_tasks(orch2, 1)
@@ -505,14 +288,11 @@ async def test_insert_while_running_and_grace_boundary():
 
 
 async def test_card_uuid_survives_db_reset_without_feishu_collision():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         transport = FakeTransport()
         data_dir = tmp / "data"
 
-        async def runner(task, prompt):
-            md, html = make_files(tmp, f"uuid-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", f"卡{uuid_text(task)}", md, html), "stderr": ""}
+        runner = success_runner(tmp, prefix="uuid", title=lambda task: f"卡{uuid_text(task)}")
 
         def uuid_text(task):
             return task["id"]
@@ -561,11 +341,14 @@ async def test_card_uuid_survives_db_reset_without_feishu_collision():
 
 def _progress_count_from_card(payload):
     body = payload["body"]["elements"][0]["columns"][0]["elements"]
-    assert [e.get("element_id") for e in body] == ["summary", "history_panel"], [e.get("element_id") for e in body]
+    assert [e.get("element_id") for e in body] == ["summary", "latest", "history_panel"], [e.get("element_id") for e in body]
     summary = body[0]
     elapsed = summary["columns"][0]["elements"][0]
-    count = summary["columns"][1]["elements"][0]
     assert elapsed["element_id"] == "elapsed" and elapsed["icon"]["token"] == "time_outlined"
+    if len(summary["columns"]) == 1:
+        assert "progress_count" not in json.dumps(payload, ensure_ascii=False)
+        return None
+    count = summary["columns"][1]["elements"][0]
     assert count["element_id"] == "progress_count"
     assert count["icon"] == {"tag": "standard_icon", "token": "edit-discription_outlined", "color": "grey"}
     return count["content"]
@@ -599,9 +382,7 @@ async def test_progress_count_semantics_and_live_updates():
     assert failed_card["header"]["template"] == "red"
 
     # Live progression through the orchestrator: updates the same card with 0/3 -> ... -> 2/3.
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         async def runner(task, prompt):
             if "fail" in task["url"]:
                 await asyncio.sleep(0.03)
@@ -609,8 +390,7 @@ async def test_progress_count_semantics_and_live_updates():
             await asyncio.sleep(0.08 if "slow" in task["url"] else 0.03)
             md, html = make_files(tmp, f"pc-{task['id']}")
             return {"returncode": 0, "stdout": success_output("done", f"任务{task['id']}", md, html), "stderr": ""}
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=3, max_retries=0)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=3, max_retries=0)
         gw = FakeGateway()
         for i, url in enumerate(["https://example.com/slow-ok", "https://example.com/fail", "https://example.com/ok"]):
             await orch.pre_dispatch(make_event(f"归档 {url}", message_id=f"pc-{i}"), gw)
@@ -627,7 +407,7 @@ async def test_progress_count_semantics_and_live_updates():
         # old long summary absent in every update; layout order remains summary/tasks/history_panel
         for payload in payloads:
             body = payload["body"]["elements"][0]["columns"][0]["elements"]
-            assert [e.get("element_id") for e in body] == ["summary", "history_panel"]
+            assert [e.get("element_id") for e in body] == ["summary", "latest", "history_panel"]
             ptext = json.dumps(payload, ensure_ascii=False)
             assert "共 3 项" not in ptext
             assert "https://example.com" not in ptext
@@ -639,88 +419,76 @@ async def test_progress_count_semantics_and_live_updates():
 
 
 async def test_worker_stream_json_tool_steps():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         gate = tmp / "continue.flag"
-        out_dir = tmp / "out"
-        out_dir.mkdir()
-        script = tmp / "fake_stream_hermes.py"
-        script.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, sys, time\n"
-            "from pathlib import Path\n"
-            "args = sys.argv[1:]\n"
-            "assert args[:3] == ['-p', 'scribe', 'chat'], args\n"
-            "assert args[args.index('--format') + 1] == 'stream-json' and '--oneshot' in args\n"
-            "prompt = args[args.index('-q') + 1]\n"
-            "root = Path(sys.argv[0]).parent\n"
-            "out = root / 'out'\n"
-            "md = out / 'note.md'; html = out / 'note.html'\n"
-            "md.write_text('# note', encoding='utf-8'); html.write_text('<html></html>', encoding='utf-8')\n"
-            "def emit(obj): print(json.dumps(obj, ensure_ascii=False), flush=True)\n"
-            "emit({'type': 'system', 'subtype': 'init', 'session_id': 's'})\n"
-            "emit({'type': 'tool_use', 'name': 'skill_view', 'input': {'name': 'article-archival'}, 'tool_call_id': 't1'})\n"
-            "emit({'type': 'tool_result', 'name': 'skill_view', 'tool_call_id': 't1', 'output': 'ok', 'is_error': False})\n"
-            "emit({'type': 'tool_use', 'name': 'read_file', 'input': {'path': '/tmp/article.md'}, 'tool_call_id': 't2'})\n"
-            "emit({'type': 'tool_result', 'name': 'read_file', 'tool_call_id': 't2', 'output': 'ok', 'is_error': False})\n"
-            "deadline = time.time() + 3\n"
-            "while not (root / 'continue.flag').exists() and time.time() < deadline:\n"
-            "    time.sleep(0.02)\n"
-            "emit({'type': 'tool_use', 'name': 'web_extract', 'input': {'urls': ['https://example.com/a?token=secret-value&q=hello']}, 'tool_call_id': 't3'})\n"
-            "emit({'type': 'tool_result', 'name': 'web_extract', 'tool_call_id': 't3', 'output': 'ok', 'is_error': False})\n"
-            "emit({'type': 'tool_use', 'name': 'write_file', 'input': {'path': str(out / '归档.md')}, 'tool_call_id': 't4'})\n"
-            "emit({'type': 'tool_result', 'name': 'write_file', 'tool_call_id': 't4', 'output': 'ok', 'is_error': False})\n"
-            "emit({'type': 'tool_use', 'name': 'terminal', 'input': {'command': 'printf head\\nprintf body\\nwc -l result.md'}, 'tool_call_id': 't5'})\n"
-            "emit({'type': 'tool_result', 'name': 'terminal', 'tool_call_id': 't5', 'output': 'ok', 'is_error': False})\n"
-            "emit({'type': 'tool_use', 'name': 'browser_navigate', 'input': {'url': 'https://example.com/page'}, 'tool_call_id': 't6'})\n"
-            "emit({'type': 'tool_result', 'name': 'browser_navigate', 'tool_call_id': 't6', 'output': 'ok', 'is_error': False})\n"
-            "emit({'type': 'tool_use', 'name': 'search_files', 'input': {'pattern': '*.md', 'path': str(out)}, 'tool_call_id': 't7'})\n"
-            "emit({'type': 'tool_result', 'name': 'search_files', 'tool_call_id': 't7', 'output': 'error: blocked', 'is_error': True})\n"
-            "payload = {'status': 'done', 'title': '工具步骤测试', 'summary': '摘要', 'md_path': str(md), 'html_path': str(html), 'error': ''}\n"
-            "final = 'done\\n```json\\n' + json.dumps(payload, ensure_ascii=False) + '\\n```'\n"
-            "emit({'type': 'text', 'text': final})\n"
-            "emit({'type': 'result', 'session_id': 's', 'exit_code': 0, 'text': final})\n",
-            encoding="utf-8",
-        )
-        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        gate2 = tmp / "continue2.flag"
+        script = prepare_fake_hermes(tmp, "fake_stream_hermes.py")
         transport = FakeTransport()
-        orch = make_orchestrator(tmp, transport=transport, max_parallel=1,
-                                 worker_bin=str(script), worker_profile="scribe", worker_timeout_seconds=5.0)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(
+            tmp, transport=transport, max_parallel=1,
+            worker_bin=str(script), worker_profile="scribe", worker_timeout_seconds=5.0)
         await orch.pre_dispatch(make_event("归档 https://example.com/source-article", message_id="m-stream"), FakeGateway())
 
+        def body_of(payload):
+            return payload["body"]["elements"][0]["columns"][0]["elements"]
+
+        def latest_row_of(payload):
+            latest = next(el for el in body_of(payload) if el.get("element_id") == "latest")
+            return latest["columns"][0]["elements"][0]
+
+        async def current_step(expected):
+            for card in transport.cards.values():
+                for payload in [card["initial"]] + [p for _, p in card["updates"]]:
+                    row = latest_row_of(payload)
+                    if expected in row.get("content", ""):
+                        return row
+            return None
+
         async def first_tool_step_visible():
-            for cid, card in transport.cards.items():
-                payloads = [card["initial"]] + [p for _, p in card["updates"]]
-                for payload in payloads:
-                    body = payload["body"]["elements"][0]["columns"][0]["elements"]
-                    if len(body) >= 2 and body[1].get("element_id") == "history_panel":
-                        txt = json.dumps(body[1], ensure_ascii=False)
-                        if "读取技能 → article-archival" in txt and "读取 → /tmp/article.md" in txt:
-                            return True
+            for card in transport.cards.values():
+                for payload in [card["initial"]] + [p for _, p in card["updates"]]:
+                    body = body_of(payload)
+                    hist = next((el for el in body if el.get("element_id") == "history_panel"), None)
+                    if hist is None:
+                        continue
+                    txt = json.dumps(hist, ensure_ascii=False)
+                    cur = latest_row_of(payload)
+                    if ("读取技能 → article-archival" in txt and "读取 → /tmp/article.md" in txt
+                            and "读取 → /tmp/article.md · 运行中" in cur.get("content", "")
+                            and cur.get("icon", {}).get("token") == "doc_outlined"):
+                        return True
             return False
 
         await wait_until(first_tool_step_visible, timeout=4)
         gate.write_text("go", encoding="utf-8")
+
+        async def web_extract_current():
+            row = await current_step("读取网页 → https://example.com/a?q=hello · 完成")
+            return bool(row and row.get("icon", {}).get("token") == "web-card_outlined")
+        await wait_until(web_extract_current, timeout=4)
+        gate2.write_text("go", encoding="utf-8")
         await wait_closed(orch, 1)
-        await wait_until(lambda: len(transport.sent_documents) == 1)
+        await transport.wait_documents(1)
         assert len(transport.create_calls) == 2
-        progress_card = next(cid for cid, payload in transport.create_calls
-                             if '"element_id": "summary"' in json.dumps(payload, ensure_ascii=False))
-        final_payload = transport.cards[progress_card]["updates"][-1][1]
-        body = final_payload["body"]["elements"][0]["columns"][0]["elements"]
-        assert [e.get("element_id") for e in body] == ["summary", "history_panel"]
-        panel = body[1]
+        progress_card = transport.progress_card_id()
+        final_payload = transport.latest_payload(progress_card)
+        body = body_of(final_payload)
+        assert [e.get("element_id") for e in body] == ["summary", "latest", "history_panel"]
+        assert len(body[0]["columns"]) == 1  # single-task batch hides progress count
+        final_text = json.dumps(final_payload, ensure_ascii=False)
+        assert "progress_count" not in final_text and "secret-value" not in final_text
+        latest = latest_row_of(final_payload)
+        assert latest.get("content", "").startswith("搜索文件 → ") and latest.get("content", "").endswith("· 失败")
+        assert latest.get("icon", {}).get("token") == "doc-search_outlined"
+        panel = body[2]
         assert panel["header"]["title"]["content"] == "7 步", panel["header"]
         rows = panel["elements"]
         assert len(rows) == 7, rows
         contents = [r.get("content", "") for r in rows]
         icons = [r.get("icon", {}).get("token") for r in rows]
-        texts = json.dumps(panel, ensure_ascii=False)
         assert "读取技能 → article-archival · 完成" in contents and "wiki-book_outlined" in icons
         assert "读取 → /tmp/article.md · 完成" in contents and "doc_outlined" in icons
         assert any("读取网页 → https://example.com/a?q=hello · 完成" in c for c in contents)
-        assert "secret-value" not in texts  # tool_detail strips non-public query params
         assert "web-card_outlined" in icons
         assert any("写入 → " in c and "归档.md · 完成" in c for c in contents)
         assert "edit_outlined" in icons
@@ -730,28 +498,25 @@ async def test_worker_stream_json_tool_steps():
         assert "browser-mac_outlined" in icons
         assert any("搜索文件 → " in c and ".md" in c and c.endswith("· 失败") for c in contents)
         assert "doc-search_outlined" in icons
-        # Only actual tool operations: no queue/task lifecycle text in history.
+        # Only actual tool operations: no queue/task lifecycle text in the card.
         lifecycle = ("任务 #", "已排队", "开始处理", "已完成：", "复用旧档", "将重试", "进程恢复", "同源复用", "未完成：")
         for phrase in lifecycle:
-            assert phrase not in texts, phrase
-        assert "归档 https://example.com/source-article" not in texts
-        import sqlite3 as _sqlite
-        conn = _sqlite.connect(orch.db_path)
+            assert phrase not in final_text, phrase
+        assert "归档 https://example.com/source-article" not in final_text
+        conn = sqlite3.connect(orch.db_path)
         kinds = conn.execute("SELECT kind, COUNT(*) FROM task_events GROUP BY kind").fetchall()
         conn.close()
         assert kinds == [("tool", 7)], kinds
         # Result card/title/attachment flow is unchanged.
-        result_payload = transport.cards[next(cid for cid, _ in transport.create_calls if cid != progress_card)]["updates"][-1][1]
+        result_payload = transport.latest_payload(transport.result_card_id())
         result_text = json.dumps(result_payload, ensure_ascii=False)
         assert "工具步骤测试" in result_text and "secret-value" not in result_text
         await orch.stop()
-    print("PASS: progress history shows real worker tool operations from stream-json, no lifecycle steps, 40/27KB intact")
+    print("PASS: progress shows live current tool line + history from stream-json; single task hides count; no lifecycle")
 
 
 async def test_default_parallel_six():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         active = 0
         max_active = 0
         started = []
@@ -766,9 +531,8 @@ async def test_default_parallel_six():
             md, html = make_files(tmp, f"p6-{task['id']}")
             return {"returncode": 0, "stdout": success_output("done", f"并发{task['id']}", md, html), "stderr": ""}
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport)  # code default max_parallel=6
-        assert orch.settings["max_parallel"] == 6, orch.settings
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner)
+        assert orch.settings["max_parallel"] == 6, orch.settings  # code default
         gateway = FakeGateway()
         for i in range(8):
             await orch.pre_dispatch(make_event(f"归档 https://example.com/p6-{i}", message_id=f"m6-{i}"), gateway)
@@ -805,7 +569,7 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
     assert card["header"] == cards.native_header("running", "Scribe")
     assert card["header"]["text_tag_list"][0]["text"]["content"] == "执行中"
     body = card["body"]["elements"][0]["columns"][0]["elements"]
-    assert [e.get("element_id") for e in body] == ["summary", "history_panel"]
+    assert [e.get("element_id") for e in body] == ["summary", "latest", "history_panel"]
     cols = body[0]["columns"]
     elapsed, count = cols[0]["elements"][0], cols[1]["elements"][0]
     assert elapsed["content"] == "1 分 5 秒" and elapsed["text_size"] == "notation"
@@ -814,7 +578,7 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
     assert count["icon"]["token"] == "edit-discription_outlined" and count["text_size"] == "notation"
     summary_text = json.dumps(body[0], ensure_ascii=False)
     assert "共 4 项" not in summary_text and "排队" not in summary_text and "执行中" not in summary_text
-    panel = body[1]
+    panel = body[2]
     assert panel["expanded"] is False and panel["header"]["title"]["content"] == "45 步"
     panel_text = json.dumps(panel["elements"], ensure_ascii=False)
     assert "超出卡片展示范围" in panel_text
@@ -839,18 +603,13 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
 
 
 async def test_single_message_five_links_candidate_and_card_count():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         calls = []
 
-        async def runner(task, prompt):
-            calls.append(task["source_key"])
-            md, html = make_files(tmp, f"multi-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", f"批量{task['id']}", md, html), "stderr": ""}
+        runner = success_runner(tmp, prefix="multi", title=lambda task: f"批量{task['id']}",
+                                on_task=lambda task: calls.append(task["source_key"]))
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=6)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=6)
         gateway = FakeGateway()
         combined = " ".join(ALL_URLS)
         event = make_event(combined, message_id="m-combined")
@@ -881,9 +640,7 @@ async def test_single_message_five_links_candidate_and_card_count():
 
 
 async def test_late_join_and_batch_boundary():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         gate = asyncio.Event()
 
         async def runner(task, prompt):
@@ -894,8 +651,7 @@ async def test_late_join_and_batch_boundary():
                 await asyncio.sleep(0.01)
             return {"returncode": 0, "stdout": success_output("reused" if "old" in task["url"] else "done", task["url"], md, html), "stderr": ""}
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=2)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=2)
         gateway = FakeGateway()
         assert orch.has_active_batch("chat-1") is False
         first = await orch.pre_dispatch(make_event("归档 https://example.com/slow-1", message_id="m-1"), gateway)
@@ -911,7 +667,6 @@ async def test_late_join_and_batch_boundary():
         third = await orch.pre_dispatch(make_event("归档 https://example.com/new-3", message_id="m-3"), gateway)
         assert third["action"] == "skip"
         await wait_until(lambda: len(transport.sent_messages) == 4)
-        import sqlite3
         with sqlite3.connect(orch.db_path) as conn:
             batches = conn.execute("SELECT id FROM batches ORDER BY id").fetchall()
             second_batch = conn.execute("SELECT batch_id FROM tasks WHERE message_id='m-3'").fetchone()[0]
@@ -923,9 +678,7 @@ async def test_late_join_and_batch_boundary():
 
 
 async def test_partial_failure_retry_and_attachments():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         calls = {}
 
         async def runner(task, prompt):
@@ -939,8 +692,7 @@ async def test_partial_failure_retry_and_attachments():
             status = "reused" if "old" in url else "done"
             return {"returncode": 0, "stdout": success_output(status, url.rsplit("/", 1)[-1], md, html), "stderr": ""}
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_retries=1, max_parallel=2)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_retries=1, max_parallel=2)
         gateway = FakeGateway()
         batch_id = None
         for idx, url in enumerate([
@@ -962,9 +714,12 @@ async def test_partial_failure_retry_and_attachments():
         assert "worker exit 2" in tasks[2]["error"]
         assert len(transport.sent_documents) == 3  # failed task has no attachment
         batch = await fetch_batch(orch, batch_id)
-        result_payload = transport.cards[batch["result_card_id"]]["updates"][-1][1]
+        result_payload = transport.latest_payload(batch["result_card_id"])
         text = json.dumps(result_payload, ensure_ascii=False)
-        assert "完成 2" in text and "复用旧档 1" in text and "失败 1" in text, text
+        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+        assert "共 4 项" not in text and "HTML 附件：" not in text
+        assert "完成 2" not in text and "复用旧档 1" not in text and "失败 1" not in text, text
+        assert "✅ 已完成" in text and "♻️ 复用旧档" in text and "❌ 失败" in text
         assert "always-fail-3" in text and "worker exit 2" in text
         progress_payload = transport.cards[batch["progress_card_id"]]["updates"][-1][1]
         header = json.dumps(progress_payload["header"], ensure_ascii=False)
@@ -978,18 +733,12 @@ async def test_partial_failure_retry_and_attachments():
 
 
 async def test_duplicate_links_and_dedupe():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         worker_calls = []
 
-        async def runner(task, prompt):
-            worker_calls.append(task["source_key"])
-            md, html = make_files(tmp, "dedupe")
-            return {"returncode": 0, "stdout": success_output("done", "去重文章", md, html), "stderr": ""}
-
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=2)
-        await orch.bind_adapter(transport)
+        runner = success_runner(tmp, prefix="dedupe", title="去重文章",
+                                on_task=lambda task: worker_calls.append(task["source_key"]))
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=2)
         gateway = FakeGateway()
         # Same source with different tracking params in two separate messages.
         await orch.pre_dispatch(make_event("归档 https://x.com/a/status/123?s=20", message_id="m-1"), gateway)
@@ -1013,16 +762,14 @@ async def test_duplicate_links_and_dedupe():
         # Only 2 unique HTML files were uploaded (duplicate not re-sent).
         assert len(transport.sent_documents) == 2
         batch = await fetch_batch(orch, batch_id)
-        text = json.dumps(transport.cards[batch["result_card_id"]]["updates"][-1][1], ensure_ascii=False)
-        assert "同源复用，不重复发送" in text and "复用旧档 1" in text, text
+        text = json.dumps(transport.latest_payload(batch["result_card_id"]), ensure_ascii=False)
+        assert "同源复用，不重复发送" in text and "♻️ 复用旧档" in text and "复用旧档 1" not in text, text
         await orch.stop()
     print("PASS: duplicate same-source links reuse result, one worker, one attachment, visible in result card")
 
 
 async def test_restart_recovery_and_card_idempotency():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         started = asyncio.Event()
         release = asyncio.Event()
         invocations = []
@@ -1035,8 +782,7 @@ async def test_restart_recovery_and_card_idempotency():
             md, html = make_files(tmp, f"recover-{task['id']}")
             return {"returncode": 0, "stdout": success_output("done", f"恢复任务{task['id']}", md, html), "stderr": ""}
 
-        orch1 = make_orchestrator(tmp, runner=slow_runner, transport=transport, max_parallel=2)
-        await orch1.bind_adapter(transport)
+        orch1, transport = await bound_orchestrator(tmp, runner=slow_runner, max_parallel=2)
         gateway = FakeGateway()
         await orch1.pre_dispatch(make_event("https://example.com/r-1", message_id="m-1"), gateway)
         await orch1.pre_dispatch(make_event("https://example.com/r-2", message_id="m-2"), gateway)
@@ -1045,7 +791,6 @@ async def test_restart_recovery_and_card_idempotency():
         await wait_until(lambda: len(transport.create_calls) >= 1)
         progress_card_count = len(transport.create_calls)
         await orch1.stop()
-        import sqlite3
         with sqlite3.connect(orch1.db_path) as conn:
             rows = conn.execute("SELECT id, status, attempts FROM tasks").fetchall()
             assert all(r[1] == "queued" for r in rows), rows
@@ -1062,8 +807,7 @@ async def test_restart_recovery_and_card_idempotency():
             md, html = make_files(tmp, f"recover-{task['id']}")
             return {"returncode": 0, "stdout": success_output("done", f"恢复任务{task['id']}", md, html), "stderr": ""}
 
-        orch2 = make_orchestrator(tmp, runner=fast_runner, transport=transport, max_parallel=2)
-        await orch2.bind_adapter(transport)
+        orch2, transport = await bound_orchestrator(tmp, runner=fast_runner, transport=transport, max_parallel=2)
         await wait_closed(orch2, batch_id)
         await wait_until(lambda: len(transport.sent_documents) == 2)
         assert len(invocations) == 2
@@ -1078,12 +822,11 @@ async def test_restart_recovery_and_card_idempotency():
         assert all(r[2] == 1 for r in task_rows), task_rows
         # Replaying the progress/result card sends with the same persisted card ids reuses Feishu's
         # deterministic uuid dedupe: no second message is created.
-        import sqlite3 as _sqlite
-        with _sqlite.connect(orch2.db_path) as bare:
+        with sqlite3.connect(orch2.db_path) as bare:
             bare.execute("UPDATE batches SET progress_message_id=NULL, result_message_id=NULL, result_sent=0 WHERE id=?", (batch_id,))
             bare.commit()
-        with _sqlite.connect(orch2.db_path) as conn:
-            conn.row_factory = _sqlite.Row
+        with sqlite3.connect(orch2.db_path) as conn:
+            conn.row_factory = sqlite3.Row
             batch_row = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
         messages_before = len(transport.sent_messages)
         await orch2._send_result_card(batch_id)
@@ -1104,37 +847,28 @@ async def test_restart_recovery_and_card_idempotency():
 
 
 async def test_card_api_retry_and_fallback():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         transport = FakeTransport()
         transport.fail_update_queue = ["fail", "fail"]
         transport.fail_documents = {}
 
-        async def runner(task, prompt):
-            md, html = make_files(tmp, f"api-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", "接口重试", md, html), "stderr": ""}
-
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1, card_api_retries=3, attachment_retries=2)
-        await orch.bind_adapter(transport)
+        runner = success_runner(tmp, prefix="api", title="接口重试")
+        orch, transport = await bound_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1, card_api_retries=3, attachment_retries=2)
         gateway = FakeGateway()
         await orch.pre_dispatch(make_event("https://example.com/api-1", message_id="m-1"), gateway)
         await wait_until(lambda: len(transport.sent_documents) == 1)
         await wait_closed(orch, 1)
         # transient 429s were retried and card edit still succeeded on same entity
         assert len(transport.update_calls) >= 2
+        await orch.stop()
         print("PASS: Feishu card update retries after simulated 429 without duplicate cards")
 
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         transport = FakeTransport()
         transport.fail_documents = {}
 
-        async def runner(task, prompt):
-            md, html = make_files(tmp, f"fallback-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", "回退结果", md, html), "stderr": ""}
-
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1, card_api_retries=1)
-        await orch.bind_adapter(transport)
+        runner = success_runner(tmp, prefix="fallback", title="回退结果")
+        orch, transport = await bound_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1, card_api_retries=1)
         # Make both progress creation and result creation fail, forcing fallback text.
         async def always_fail(payload):
             raise RuntimeError("cardkit unavailable")
@@ -1151,8 +885,7 @@ async def test_card_api_retry_and_fallback():
 
 
 async def test_attachment_retry_and_failure_report():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         transport = FakeTransport()
         md, html = make_files(tmp, "att")
         transport.fail_documents[html] = 1
@@ -1160,18 +893,16 @@ async def test_attachment_retry_and_failure_report():
         async def runner(task, prompt):
             return {"returncode": 0, "stdout": success_output("done", "附件重试", md, html), "stderr": ""}
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, attachment_retries=1, card_api_retries=2)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, transport=transport, attachment_retries=1, card_api_retries=2)
         await orch.pre_dispatch(make_event("https://example.com/att-1", message_id="m-att"), FakeGateway())
         await wait_until(lambda: len(transport.sent_documents) == 1)
         await wait_closed(orch, 1)
         batch = await fetch_batch(orch, 1)
-        text = json.dumps(transport.cards[batch["result_card_id"]]["updates"][-1][1], ensure_ascii=False)
-        assert "已发送 1" in text and "附件：已发送" in text, text
+        text = json.dumps(transport.latest_payload(batch["result_card_id"]), ensure_ascii=False)
+        assert "附件：已发送" in text and "已发送 1" not in text and "HTML 附件：" not in text, text
         await orch.stop()
 
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         transport = FakeTransport()
         md, html = make_files(tmp, "attfail")
         transport.fail_documents[html] = 99
@@ -1179,68 +910,39 @@ async def test_attachment_retry_and_failure_report():
         async def runner(task, prompt):
             return {"returncode": 0, "stdout": success_output("done", "附件失败", md, html), "stderr": ""}
 
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, attachment_retries=1, card_api_retries=2)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, transport=transport, attachment_retries=1, card_api_retries=2)
         await orch.pre_dispatch(make_event("https://example.com/attfail-1", message_id="m-af"), FakeGateway())
         await wait_closed(orch, 1)
         batch = await fetch_batch(orch, 1)
-        text = json.dumps(transport.cards[batch["result_card_id"]]["updates"][-1][1], ensure_ascii=False)
-        assert "失败 1" in text and "发送失败" in text, text
+        text = json.dumps(transport.latest_payload(batch["result_card_id"]), ensure_ascii=False)
+        assert "附件：发送失败" in text and "失败 1" not in text and "HTML 附件：" not in text, text
         assert len(transport.cards) == 2
         await orch.stop()
     print("PASS: HTML attachment retry succeeds; persistent failure is reflected in the single result card")
 
 
 async def test_worker_timeout_and_subprocess():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        script = tmp / "fake_hermes.py"
-        script.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, sys, time\n"
-            "from pathlib import Path\n"
-            "args = sys.argv[1:]\n"
-            "assert args[:3] == ['-p', 'scribe', 'chat'], args\n"
-            "assert '--format' in args and args[args.index('--format') + 1] == 'stream-json', args\n"
-            "assert '--oneshot' in args and '-q' in args, args\n"
-            "prompt = args[args.index('-q') + 1]\n"
-            "if 'SLOWTASK' in prompt:\n"
-            "    time.sleep(2)\n"
-            "root = Path(sys.argv[0]).parent / 'out'\n"
-            "root.mkdir(exist_ok=True)\n"
-            "md = root / 'n.md'; html = root / 'n.html'\n"
-            "md.write_text('# n', encoding='utf-8'); html.write_text('<html></html>', encoding='utf-8')\n"
-            "payload = {'status': 'done', 'title': '子进程任务', 'summary': '摘要', "
-            "'md_path': str(md), 'html_path': str(html), 'error': ''}\n"
-            "final = 'done\\n```json\\n' + json.dumps(payload, ensure_ascii=False) + '\\n```'\n"
-            "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'fake'}, ensure_ascii=False))\n"
-            "print(json.dumps({'type': 'tool_use', 'name': 'skill_view', 'input': {'name': 'article-archival'}, 'tool_call_id': 'c1'}, ensure_ascii=False))\n"
-            "print(json.dumps({'type': 'tool_result', 'name': 'skill_view', 'tool_call_id': 'c1', 'output': 'ok', 'is_error': False}, ensure_ascii=False))\n"
-            "print(json.dumps({'type': 'result', 'session_id': 'fake', 'exit_code': 0, 'text': final}, ensure_ascii=False))\n",
-            encoding="utf-8",
-        )
-        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    with tempdir() as tmp:
+        script = prepare_fake_hermes(tmp)
         transport = FakeTransport()
-        orch = make_orchestrator(tmp, transport=transport, max_parallel=1, max_retries=0,
-                                 worker_bin=str(script), worker_profile="scribe",
-                                 worker_timeout_seconds=1.0)
-        await orch.bind_adapter(transport)
-        await orch.pre_dispatch(make_event("https://example.com/sub-1", message_id="m-sub"), FakeGateway())
+        orch, transport = await bound_orchestrator(
+            tmp, transport=transport, max_parallel=1, max_retries=0,
+            worker_bin=str(script), worker_profile="scribe", worker_timeout_seconds=1.0)
+        await orch.pre_dispatch(make_event("SIMPLE_MODE https://example.com/sub-1", message_id="m-sub"), FakeGateway())
         await wait_closed(orch, 1)
-        await wait_until(lambda: len(transport.sent_documents) == 1)
+        await transport.wait_documents(1)
         tasks = await fetch_tasks(orch, 1)
         assert tasks[0]["status"] == "done" and tasks[0]["title"] == "子进程任务", dict(tasks[0])
         await orch.stop()
 
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         transport = FakeTransport()
         async def slow_runner(task, prompt):
             await asyncio.sleep(5)
             return {"returncode": 0, "stdout": "", "stderr": ""}
-        orch = make_orchestrator(tmp, runner=slow_runner, transport=transport, max_parallel=1,
-                                 max_retries=0, worker_timeout_seconds=0.08)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(
+            tmp, runner=slow_runner, transport=transport, max_parallel=1,
+            max_retries=0, worker_timeout_seconds=0.15)
         await orch.pre_dispatch(make_event("https://example.com/timeout-1", message_id="m-to"), FakeGateway())
         await wait_closed(orch, 1)
         tasks = await fetch_tasks(orch, 1)
@@ -1250,18 +952,11 @@ async def test_worker_timeout_and_subprocess():
 
 
 async def test_interception_guards():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        transport = FakeTransport()
+    with tempdir() as tmp:
         calls = []
 
-        async def runner(task, prompt):
-            calls.append(task["url"])
-            md, html = make_files(tmp, f"g-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", "守卫", md, html), "stderr": ""}
-
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=2)
-        await orch.bind_adapter(transport)
+        runner = success_runner(tmp, prefix="g", title="守卫", on_task=lambda task: calls.append(task["url"]))
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=2)
         gw = FakeGateway(authorized=True)
         # non-URL text passes to gateway
         assert await orch.pre_dispatch(make_event("你好，今天怎么样"), gw) is None
@@ -1273,7 +968,6 @@ async def test_interception_guards():
         assert await orch.pre_dispatch(make_event("https://example.com/x", chat_type="group"), gw) is None
         assert await orch.pre_dispatch(make_event("https://example.com/x", platform="telegram"), gw) is None
         # no link tasks were created by rejected events
-        import sqlite3
         with sqlite3.connect(orch.db_path) as conn:
             assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
         # One message with two distinct links creates two tasks in the same batch.
@@ -1291,8 +985,7 @@ async def test_interception_guards():
 
 
 async def test_replay_after_close_creates_no_empty_batch():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         md, html = make_files(tmp, "replay")
         calls = []
 
@@ -1300,9 +993,7 @@ async def test_replay_after_close_creates_no_empty_batch():
             calls.append(task["url"])
             return {"returncode": 0, "stdout": success_output("done", "重放", md, html), "stderr": ""}
 
-        transport = FakeTransport()
-        orch = make_orchestrator(tmp, runner=runner, transport=transport)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner)
         gateway = FakeGateway()
         await orch.pre_dispatch(make_event("归档 https://example.com/replay", message_id="m-replay"), gateway)
         await wait_closed(orch, 1)
@@ -1330,13 +1021,10 @@ async def test_replay_after_close_creates_no_empty_batch():
 
 
 async def test_finalize_failure_keeps_closing_and_restart_redelivers():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         md, html = make_files(tmp, "finalize-fail")
 
-        async def runner(task, prompt):
-            return {"returncode": 0, "stdout": success_output("done", "投递重试", md, html), "stderr": ""}
-
+        runner = success_runner(tmp, prefix="finalize-fail", title="投递重试")
         transport = FakeTransport()
         async def fail_create(payload):
             raise RuntimeError("cardkit unavailable")
@@ -1344,8 +1032,7 @@ async def test_finalize_failure_keeps_closing_and_restart_redelivers():
             raise RuntimeError("text fallback unavailable")
         transport.mt_create_card = fail_create
         transport.mt_send_text = fail_text
-        orch1 = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1, card_api_retries=1)
-        await orch1.bind_adapter(transport)
+        orch1, transport = await bound_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1, card_api_retries=1)
         await orch1.pre_dispatch(make_event("https://example.com/finalize-fail", message_id="m-ff"), FakeGateway())
 
         async def finalized_without_delivery():
@@ -1358,8 +1045,7 @@ async def test_finalize_failure_keeps_closing_and_restart_redelivers():
         await orch1.stop()
 
         transport2 = FakeTransport()
-        orch2 = make_orchestrator(tmp, runner=runner, transport=transport2, max_parallel=1)
-        await orch2.bind_adapter(transport2)
+        orch2, transport2 = await bound_orchestrator(tmp, runner=runner, transport=transport2, max_parallel=1)
         await wait_closed(orch2, 1)
         batch2 = await fetch_batch(orch2, 1)
         assert batch2["result_sent"] == 1 and batch2["result_message_id"], dict(batch2)
@@ -1372,8 +1058,7 @@ async def test_finalize_failure_keeps_closing_and_restart_redelivers():
 
 
 async def test_concurrent_progress_refresh_serialized():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         gate = asyncio.Event()
 
         async def runner(task, prompt):
@@ -1390,8 +1075,7 @@ async def test_concurrent_progress_refresh_serialized():
             await asyncio.sleep(0.05)
             return await original_create(payload)
         transport.mt_create_card = slow_create
-        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1)
         result = orch.enqueue_text("chat-1", "https://example.com/serial", "m-serial")
         batch_id = result["batch_id"]
         await asyncio.gather(orch._refresh_progress(batch_id), orch._refresh_progress(batch_id))
@@ -1406,8 +1090,7 @@ async def test_concurrent_progress_refresh_serialized():
 
 
 async def test_parallel_tool_call_matching():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         orch = Orchestrator(tmp / "data", settings={"history_retention_days": 0})
         orch._ensure_db()
         with orch._connect() as conn:
@@ -1442,12 +1125,10 @@ async def test_parallel_tool_call_matching():
 
 
 async def test_schema_migration_and_retention():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         data = tmp / "data"
         data.mkdir()
         db_path = data / "multitask.sqlite3"
-        import sqlite3
         conn = sqlite3.connect(db_path)
         conn.executescript(
             """
@@ -1507,17 +1188,14 @@ async def test_schema_migration_and_retention():
 
 
 async def test_log_privacy_and_permissions():
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
+    with tempdir() as tmp:
         md, html = make_files(tmp, "logpriv")
 
         async def runner(task, prompt):
             return {"returncode": 0, "stdout": success_output("done", "日志", md, html),
                     "stderr": "stderr-line", "raw_stdout": "SECRET-RAW-TOOL-OUTPUT"}
 
-        transport = FakeTransport()
-        orch = make_orchestrator(tmp, runner=runner, transport=transport)
-        await orch.bind_adapter(transport)
+        orch, transport = await bound_orchestrator(tmp, runner=runner)
         await orch.pre_dispatch(make_event("归档 https://example.com/secret?token=abc", message_id="m-log"), FakeGateway())
         await wait_closed(orch, 1)
         task = _query(orch, "SELECT log_path FROM tasks WHERE batch_id=1")[0]
@@ -1541,19 +1219,96 @@ async def test_result_card_layout_and_empty_attachments():
     card = cards.batch_result_card(snapshot)
     body = card["body"]["elements"]
     text = json.dumps(card, ensure_ascii=False)
-    assert "HTML 附件：" not in text
-    assert len(body) == 30, len(body)
+    assert card["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+    assert "text_tag_list" not in card["header"] and "template" not in card["header"]
+    assert "共 29 项" not in text and "HTML 附件：" not in text and "已完成 29 项" not in text
+    assert len(body) == 29, len(body)
     for i in range(1, 30):
         assert text.count(f"**{i}. ") == 1, i
-    with_attachments = dict(snapshot, attachments={"total": 0, "sent": 0, "pending": 0, "failed": 0})
-    assert "HTML 附件：" not in json.dumps(cards.batch_result_card(with_attachments), ensure_ascii=False)
-    with_attachments["attachments"] = {"total": 1, "sent": 1, "pending": 0, "failed": 0}
-    assert "HTML 附件：共 1 份" in json.dumps(cards.batch_result_card(with_attachments), ensure_ascii=False)
-    # Small sequential tasks keep the resize loop idempotent even without an attachments key.
+    with_attachments = dict(snapshot, attachments={"total": 1, "sent": 1, "pending": 0, "failed": 0})
+    with_text = json.dumps(cards.batch_result_card(with_attachments), ensure_ascii=False)
+    assert "HTML 附件：" not in with_text and "共 1 份" not in with_text
+    # Failed and attachment-failed rows stay explicit after removing global summaries.
+    mixed = {"batch_id": 1, "elapsed": 5, "total": 2, "steps": [], "total_steps": 0, "tasks": [
+        {"index": 1, "status": "failed", "title": "失败任务", "url": "https://example.com/fail",
+         "error": "worker exit 2"},
+        {"index": 2, "status": "done", "title": "附件失败", "url": "https://example.com/ok",
+         "summary": "摘要", "path": "/vault/a.md", "html_path": "/a.html",
+         "html_state": "failed", "html_error": "upload denied"},
+    ]}
+    mixed_card = cards.batch_result_card(mixed)
+    mixed_text = json.dumps(mixed_card, ensure_ascii=False)
+    assert mixed_card["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+    assert "**1. ❌ 失败**" in mixed_text and "错误：worker exit 2" in mixed_text
+    assert "**2. ✅ 已完成**" in mixed_text and "附件：发送失败 — upload denied" in mixed_text
+    assert "共 2 项" not in mixed_text and "HTML 附件：" not in mixed_text
+    # Empty snapshot still yields a valid non-empty card; single-turn result header is clean too.
+    empty = cards.batch_result_card({"tasks": []})
+    assert "暂无任务结果" in json.dumps(empty, ensure_ascii=False)
+    single_card = cards.result_card("结果摘要\n正文", display_name="Scribe")
+    assert single_card["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+    assert "text_tag_list" not in single_card["header"] and "template" not in single_card["header"]
+    # Small sequential tasks stay idempotent without an attachments key.
     small = {"batch_id": 1, "elapsed": 5, "total": 2, "tasks": tasks[:2], "steps": [], "total_steps": 0}
     small_body = cards.batch_result_card(small)["body"]["elements"]
-    assert len(small_body) == 3, len(small_body)
-    print("PASS: result card resize keeps one row per task and hides empty attachments note")
+    assert len(small_body) == 2, len(small_body)
+    print("PASS: result card has no global summary/status tag; per-task rows, errors and attachments stay")
+
+
+async def test_single_task_hides_count_and_current_line_placeholder():
+    with tempdir() as tmp:
+        gate = asyncio.Event()
+
+        async def runner(task, prompt):
+            await gate.wait()
+            md, html = make_files(tmp, "solo")
+            return {"returncode": 0, "stdout": success_output("done", "单任务", md, html), "stderr": ""}
+
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1)
+        await orch.pre_dispatch(make_event("归档 https://example.com/solo", message_id="m-solo"), FakeGateway())
+
+        async def running_placeholder_visible():
+            if not transport.cards:
+                return False
+            payload = transport.latest_payload(transport.progress_card_id())
+            body = payload["body"]["elements"][0]["columns"][0]["elements"]
+            latest = body[1]["columns"][0]["elements"][0]
+            return latest.get("content") == "正在开始"
+
+        await wait_until(running_placeholder_visible)
+        for payload in transport.payloads(transport.progress_card_id()):
+            body = payload["body"]["elements"][0]["columns"][0]["elements"]
+            assert [e.get("element_id") for e in body] == ["summary", "latest", "history_panel"]
+            assert len(body[0]["columns"]) == 1
+            assert body[0]["columns"][0]["elements"][0]["element_id"] == "elapsed"
+            assert "progress_count" not in json.dumps(payload, ensure_ascii=False)
+            latest = body[1]["columns"][0]["elements"][0]
+            assert latest.get("content") in {"正在开始", "暂无工具步骤"}
+            assert latest.get("icon", {}).get("token") == "chat_outlined"
+        gate.set()
+        await wait_closed(orch, 1)
+        await transport.wait_documents(1)
+
+        async def final_placeholder_visible():
+            payload = transport.latest_payload(transport.progress_card_id())
+            body = payload["body"]["elements"][0]["columns"][0]["elements"]
+            return body[1]["columns"][0]["elements"][0].get("content") == "暂无工具步骤"
+
+        await wait_until(final_placeholder_visible)
+        final = transport.latest_payload(transport.progress_card_id())
+        final_text = json.dumps(final, ensure_ascii=False)
+        final_body = final["body"]["elements"][0]["columns"][0]["elements"]
+        assert len(final_body[0]["columns"]) == 1 and "progress_count" not in final_text
+        assert final["header"]["text_tag_list"][0]["text"]["content"] == "已完成"
+        assert "暂无较早步骤" in json.dumps(final_body[2], ensure_ascii=False)
+        # Multi-task batches still show the done+reused / total count block.
+        multi = {"elapsed": 3.0, "total": 2, "steps": [], "total_steps": 0, "tasks": [
+            {"index": 1, "status": "done", "title": "a"}, {"index": 2, "status": "reused", "title": "b"}]}
+        multi_card = cards.batch_progress_card(multi, display_name="Scribe")
+        assert _progress_count_from_card(multi_card) == "2/2"
+        assert len(multi_card["body"]["elements"][0]["columns"][0]["elements"][0]["columns"]) == 2
+        await orch.stop()
+    print("PASS: single-task progress hides count and shows safe placeholder; multi-task count still shown")
 
 
 async def main():
@@ -1566,6 +1321,7 @@ async def main():
     await test_mixed_multi_target_single_message()
     await test_card_uuid_survives_db_reset_without_feishu_collision()
     await test_progress_count_semantics_and_live_updates()
+    await test_single_task_hides_count_and_current_line_placeholder()
     await test_worker_stream_json_tool_steps()
     await test_replay_after_close_creates_no_empty_batch()
     await test_finalize_failure_keeps_closing_and_restart_redelivers()

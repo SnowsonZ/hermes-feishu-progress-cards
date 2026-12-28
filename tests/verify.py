@@ -63,7 +63,7 @@ async def exercise():
 
     async def send_raw(**kwargs):
         payload = json.loads(kwargs["payload"])
-        if payload.get("header", {}).get("template") == "green" and result_failure:
+        if payload.get("schema") == "2.0" and result_failure:
             transport.append(("failed_result_attempt", result_failure))
             if result_failure == "timeout":
                 raise TimeoutError("mock result receipt timeout")
@@ -153,10 +153,8 @@ async def exercise():
     assert sends[0][2] == {"type": "card", "data": {"card_id": "entity-1"}}
     assert sends[1][2]["body"]["elements"][0]["content"] == "已经归档。"
     result_header = sends[1][2]["header"]
-    assert result_header["title"]["content"] == FIXTURE_TITLE and result_header["template"] == "green"
-    assert result_header["text_tag_list"] == [
-        {"tag": "text_tag", "text": {"tag": "plain_text", "content": "已完成"}, "color": "green"}
-    ]
+    assert result_header == {"title": {"tag": "plain_text", "content": FIXTURE_TITLE}}
+    assert "template" not in result_header and "text_tag_list" not in result_header
     card = transport[0][1]
     details, = card["body"]["elements"]
     header = card["header"]
@@ -183,7 +181,10 @@ async def exercise():
     assert replaced[1:3] == ("entity-1", len(updates) + 1)
     assert transport.index(replaced) > transport.index(sends[1])
     final_card = replaced[3]
-    assert final_card["header"] == result_header
+    assert final_card["header"] == {
+        "title": {"tag": "plain_text", "content": FIXTURE_TITLE}, "template": "green",
+        "text_tag_list": [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "已完成"}, "color": "green"}],
+    }
     updates_text = json.dumps(updates + [replaced], ensure_ascii=False)
     for detail in ("操作浏览器 → https://example.com/start?mid=1", "操作浏览器 → https://example.com/final?page=7",
                    "搜索网页 → Feishu CardKit", "搜索文件 → README.md · workspace/docs", "运行终端 → printf head … wc -l result.md",
