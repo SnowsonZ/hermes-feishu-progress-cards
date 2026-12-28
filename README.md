@@ -1,6 +1,6 @@
 # Hermes Feishu Progress Cards
 
-An independent Hermes plugin that sends one updating progress card and one final result card in Feishu/Lark direct messages. It requires Hermes 1.0.0 or newer, the official `feishu` plugin enabled in the same profile, and the Feishu application's `cardkit:card:write` permission. The tested setup uses official Feishu plugin 2.0.0 and `lark-oapi` 1.7.5.
+An independent Hermes plugin that sends one updating progress card and one final result card in Feishu/Lark direct messages. It requires Hermes 1.1.0 or newer (multi-task workers use `chat --format stream-json`), the official `feishu` plugin enabled in the same profile, and the Feishu application's `cardkit:card:write` permission. The tested setup uses Hermes 1.1.0, official Feishu plugin 2.0.0 and `lark-oapi` 1.7.5.
 
 Install from GitHub with `hermes -p my-profile plugins install SnowsonZ/hermes-feishu-progress-cards --enable`, then follow the [installation and configuration guide](docs/installation.md). The plugin's manifest name is `scribe-feishu-cards`.
 

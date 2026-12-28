@@ -298,7 +298,7 @@ async def test_concurrent_batch_and_cards():
         assert elapsed["element_id"] == "elapsed" and elapsed["icon"]["token"] == "time_outlined"
         assert elapsed["text_size"] == "notation" and elapsed["content"].endswith("秒")
         assert count["element_id"] == "progress_count" and count["content"] == "5/5"
-        assert count["icon"] == {"tag": "standard_icon", "token": "multitask_outlined", "color": "grey"}
+        assert count["icon"] == {"tag": "standard_icon", "token": "edit-discription_outlined", "color": "grey"}
         assert count["text_size"] == "notation"
         panel = body_elements[1]
         assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
@@ -567,7 +567,7 @@ def _progress_count_from_card(payload):
     count = summary["columns"][1]["elements"][0]
     assert elapsed["element_id"] == "elapsed" and elapsed["icon"]["token"] == "time_outlined"
     assert count["element_id"] == "progress_count"
-    assert count["icon"] == {"tag": "standard_icon", "token": "multitask_outlined", "color": "grey"}
+    assert count["icon"] == {"tag": "standard_icon", "token": "edit-discription_outlined", "color": "grey"}
     return count["content"]
 
 
@@ -724,7 +724,7 @@ async def test_worker_stream_json_tool_steps():
         assert "web-card_outlined" in icons
         assert any("写入 → " in c and "归档.md · 完成" in c for c in contents)
         assert "edit_outlined" in icons
-        assert any(c.startswith("运行终端 → printf head") and c.endswith("· 完成") for c in contents)
+        assert any(c.startswith("运行终端") and c.endswith("· 完成") for c in contents)
         assert "codeblock_outlined" in icons
         assert "打开网页 → https://example.com/page · 完成" in contents
         assert "browser-mac_outlined" in icons
@@ -811,7 +811,7 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
     assert elapsed["content"] == "1 分 5 秒" and elapsed["text_size"] == "notation"
     assert elapsed["icon"]["token"] == "time_outlined"
     assert count["content"] == "1/4" and count["element_id"] == "progress_count"
-    assert count["icon"]["token"] == "multitask_outlined" and count["text_size"] == "notation"
+    assert count["icon"]["token"] == "edit-discription_outlined" and count["text_size"] == "notation"
     summary_text = json.dumps(body[0], ensure_ascii=False)
     assert "共 4 项" not in summary_text and "排队" not in summary_text and "执行中" not in summary_text
     panel = body[1]
@@ -1290,6 +1290,272 @@ async def test_interception_guards():
     print("PASS: interception guardrails (auth, DM scope, commands, non-URL) and multi-link message")
 
 
+async def test_replay_after_close_creates_no_empty_batch():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        md, html = make_files(tmp, "replay")
+        calls = []
+
+        async def runner(task, prompt):
+            calls.append(task["url"])
+            return {"returncode": 0, "stdout": success_output("done", "重放", md, html), "stderr": ""}
+
+        transport = FakeTransport()
+        orch = make_orchestrator(tmp, runner=runner, transport=transport)
+        await orch.bind_adapter(transport)
+        gateway = FakeGateway()
+        await orch.pre_dispatch(make_event("归档 https://example.com/replay", message_id="m-replay"), gateway)
+        await wait_closed(orch, 1)
+        await wait_until(lambda: len(transport.sent_documents) == 1)
+        batches_before = _query(orch, "SELECT id, status FROM batches ORDER BY id")
+        cards_before, messages_before = len(transport.create_calls), len(transport.sent_messages)
+        res = await orch.pre_dispatch(make_event("归档 https://example.com/replay", message_id="m-replay"), gateway)
+        assert res and res["action"] == "skip"
+        await asyncio.sleep(0.2)
+        assert len(_query(orch, "SELECT id FROM batches")) == len(batches_before)
+        assert not orch.has_active_batch("chat-1")
+        assert len(transport.create_calls) == cards_before and len(transport.sent_messages) == messages_before
+        assert len(calls) == 1
+        # The same message_id with one seen URL and one new URL opens a new batch for the new link only.
+        res2 = await orch.pre_dispatch(
+            make_event("归档 https://example.com/replay 和 https://example.com/new-one", message_id="m-replay"),
+            gateway,
+        )
+        assert res2 and res2["action"] == "skip"
+        tasks = _query(orch, "SELECT id, batch_id, url FROM tasks ORDER BY id")
+        assert len(tasks) == 2 and tasks[1]["batch_id"] != tasks[0]["batch_id"], [dict(r) for r in tasks]
+        await wait_closed(orch, int(tasks[1]["batch_id"]))
+        await orch.stop()
+    print("PASS: replay after close creates no empty batch; mixed message opens a new batch for the new link")
+
+
+async def test_finalize_failure_keeps_closing_and_restart_redelivers():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        md, html = make_files(tmp, "finalize-fail")
+
+        async def runner(task, prompt):
+            return {"returncode": 0, "stdout": success_output("done", "投递重试", md, html), "stderr": ""}
+
+        transport = FakeTransport()
+        async def fail_create(payload):
+            raise RuntimeError("cardkit unavailable")
+        async def fail_text(chat_id, content, *, metadata=None):
+            raise RuntimeError("text fallback unavailable")
+        transport.mt_create_card = fail_create
+        transport.mt_send_text = fail_text
+        orch1 = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1, card_api_retries=1)
+        await orch1.bind_adapter(transport)
+        await orch1.pre_dispatch(make_event("https://example.com/finalize-fail", message_id="m-ff"), FakeGateway())
+
+        async def finalized_without_delivery():
+            batch = await fetch_batch(orch1, 1)
+            return batch and batch["status"] == "closing" and batch["attachments_done"] == 1
+
+        await wait_until(finalized_without_delivery)
+        batch = await fetch_batch(orch1, 1)
+        assert batch["result_sent"] == 0 and not transport.sent_messages and not transport.sent_texts
+        await orch1.stop()
+
+        transport2 = FakeTransport()
+        orch2 = make_orchestrator(tmp, runner=runner, transport=transport2, max_parallel=1)
+        await orch2.bind_adapter(transport2)
+        await wait_closed(orch2, 1)
+        batch2 = await fetch_batch(orch2, 1)
+        assert batch2["result_sent"] == 1 and batch2["result_message_id"], dict(batch2)
+        tasks = _query(orch2, "SELECT status, html_state FROM tasks WHERE batch_id=1")
+        assert [(r["status"], r["html_state"]) for r in tasks] == [("done", "sent")]
+        assert transport2.sent_documents == []  # already-sent HTML is not uploaded twice
+        assert len(transport2.sent_messages) == 2  # progress + result
+        await orch2.stop()
+    print("PASS: failed card+text delivery keeps batch closing; restart delivers result without resending HTML")
+
+
+async def test_concurrent_progress_refresh_serialized():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        gate = asyncio.Event()
+
+        async def runner(task, prompt):
+            await gate.wait()
+            md, html = make_files(tmp, "serial")
+            return {"returncode": 0, "stdout": success_output("done", "串行", md, html), "stderr": ""}
+
+        transport = FakeTransport()
+        original_create = transport.mt_create_card
+        creates = 0
+        async def slow_create(payload):
+            nonlocal creates
+            creates += 1
+            await asyncio.sleep(0.05)
+            return await original_create(payload)
+        transport.mt_create_card = slow_create
+        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1)
+        await orch.bind_adapter(transport)
+        result = orch.enqueue_text("chat-1", "https://example.com/serial", "m-serial")
+        batch_id = result["batch_id"]
+        await asyncio.gather(orch._refresh_progress(batch_id), orch._refresh_progress(batch_id))
+        await asyncio.sleep(0.05)
+        progress_cards = [cid for cid, payload in transport.create_calls
+                          if '"element_id": "summary"' in json.dumps(payload, ensure_ascii=False)]
+        assert creates == 1 and len(progress_cards) == 1, (creates, progress_cards)
+        gate.set()
+        await wait_closed(orch, batch_id)
+        await orch.stop()
+    print("PASS: concurrent progress-card refresh is serialized and creates a single card entity")
+
+
+async def test_parallel_tool_call_matching():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        orch = Orchestrator(tmp / "data", settings={"history_retention_days": 0})
+        orch._ensure_db()
+        with orch._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO batches(chat_id,status,created_at,updated_at) VALUES('chat-1','open',1,1)"
+            )
+            batch_id = int(cur.lastrowid)
+            cur = conn.execute(
+                "INSERT INTO tasks(batch_id,chat_id,message_id,source_key,url,text,status,created_at,updated_at) "
+                "VALUES(?,'chat-1','m','k','https://example.com/a','txt','running',1,1)", (batch_id,)
+            )
+            task_id = int(cur.lastrowid)
+            conn.commit()
+        task = {"id": task_id, "batch_id": batch_id}
+        orch._record_tool_event(task, "start", "read_file", {"path": "/a"}, "c1")
+        orch._record_tool_event(task, "start", "write_file", {"path": "/b"}, "c2")
+        orch._record_tool_event(task, "end", "read_file", {}, "unknown")
+        rows = [dict(r) for r in _query(orch, "SELECT call_id,status FROM task_events WHERE task_id=?", (task_id,))]
+        statuses = {r["call_id"]: r["status"] for r in rows}
+        assert statuses == {"c1": "running", "c2": "running", "unknown": "done"}, rows
+        orch._record_tool_event(task, "end", "write_file", {}, "c2", failed=True)
+        statuses = {r["call_id"]: r["status"] for r in
+                    _query(orch, "SELECT call_id,status FROM task_events WHERE task_id=?", (task_id,))}
+        assert statuses == {"c1": "running", "c2": "failed", "unknown": "done"}, statuses
+        orch._record_tool_event(task, "start", "read_file", {"path": "/c"}, "")
+        orch._record_tool_event(task, "end", "read_file", {}, "")
+        rows = [dict(r) for r in _query(orch, "SELECT call_id,status,text FROM task_events WHERE task_id=? ORDER BY id", (task_id,))]
+        statuses = {r["call_id"]: r["status"] for r in rows}
+        assert statuses["c1"] == "running" and statuses["c2"] == "failed", rows
+        assert len(rows) == 4 and any(r["call_id"] == "" and r["status"] == "done" and "读取" in r["text"] for r in rows), rows
+    print("PASS: parallel tool results match by call_id; missing call_id falls back only to same-tool running step")
+
+
+async def test_schema_migration_and_retention():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        data = tmp / "data"
+        data.mkdir()
+        db_path = data / "multitask.sqlite3"
+        import sqlite3
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE batches (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+            CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER NOT NULL,
+                chat_id TEXT NOT NULL, message_id TEXT NOT NULL, source_key TEXT NOT NULL, url TEXT,
+                text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+            CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER NOT NULL,
+                task_id INTEGER, kind TEXT NOT NULL DEFAULT 'progress', status TEXT NOT NULL DEFAULT '',
+                icon TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, created_at REAL NOT NULL);
+            """
+        )
+        conn.execute("INSERT INTO batches(chat_id,status,created_at,updated_at) VALUES('chat-1','closed',1,1)")
+        conn.execute("INSERT INTO tasks(batch_id,chat_id,message_id,source_key,url,text,status,created_at,updated_at) "
+                     "VALUES(1,'chat-1','m','k','https://e.com','t','done',1,1)")
+        conn.execute("INSERT INTO task_events(batch_id,task_id,kind,status,text,created_at) VALUES(1,1,'progress','','old',1)")
+        conn.execute("INSERT INTO task_events(batch_id,task_id,kind,status,text,created_at) VALUES(1,1,'tool','done','kept',1)")
+        conn.commit()
+        conn.close()
+        orch = Orchestrator(data, settings={"history_retention_days": 1})
+        orch._ensure_db()
+        assert _query(orch, "PRAGMA user_version")[0][0] == 1
+        cols = {r[1] for r in _query(orch, "PRAGMA table_info(task_events)")}
+        task_cols = {r[1] for r in _query(orch, "PRAGMA table_info(tasks)")}
+        batch_cols = {r[1] for r in _query(orch, "PRAGMA table_info(batches)")}
+        assert "call_id" in cols and "recoveries" in task_cols and "html_state" in task_cols and "attachments_done" in batch_cols
+        events = _query(orch, "SELECT kind, text FROM task_events")
+        assert [(r["kind"], r["text"]) for r in events] == [("tool", "kept")]
+        assert (Path(str(db_path)).stat().st_mode & 0o777) == 0o600
+
+        now = time.time()
+        with orch._connect() as db:
+            old_id = int(db.execute("INSERT INTO batches(chat_id,status,created_at,closed_at,updated_at,result_sent) "
+                                    "VALUES('chat-1','closed',?,?,?,1)", (now - 10 * 86400, now - 10 * 86400, now - 10 * 86400)).lastrowid)
+            db.execute("INSERT INTO tasks(batch_id,chat_id,message_id,source_key,text,status,created_at,updated_at) "
+                       "VALUES(?, 'chat-1','m-old','k-old','t','done',?,?)", (old_id, now - 10 * 86400, now - 10 * 86400))
+            db.execute("INSERT INTO task_events(batch_id,kind,status,text,created_at) VALUES(?, 'tool','done','old',?)", (old_id, now - 10 * 86400))
+            recent_id = int(db.execute("INSERT INTO batches(chat_id,status,created_at,closed_at,updated_at,result_sent) "
+                                       "VALUES('chat-1','closed',?,?,?,1)", (now, now, now)).lastrowid)
+            unsent_id = int(db.execute("INSERT INTO batches(chat_id,status,created_at,closed_at,updated_at,result_sent) "
+                                       "VALUES('chat-1','closed',?,?,?,0)", (now - 10 * 86400, now - 10 * 86400, now - 10 * 86400)).lastrowid)
+            db.commit()
+        orch.log_dir.mkdir(parents=True, exist_ok=True)
+        old_log = orch.log_dir / "old.log"; old_log.write_text("old")
+        recent_log = orch.log_dir / "recent.log"; recent_log.write_text("new")
+        os.utime(old_log, (now - 10 * 86400, now - 10 * 86400))
+        open_batches = orch._recover_sync()
+        assert unsent_id in open_batches and old_id not in open_batches, open_batches
+        batch_ids = {r["id"] for r in _query(orch, "SELECT id FROM batches")}
+        assert old_id not in batch_ids and recent_id in batch_ids and unsent_id in batch_ids, batch_ids
+        assert not _query(orch, "SELECT id FROM tasks WHERE batch_id=?", (old_id,))
+        assert not _query(orch, "SELECT id FROM task_events WHERE batch_id=?", (old_id,))
+        assert not old_log.exists() and recent_log.exists()
+        assert (orch.log_dir.stat().st_mode & 0o777) == 0o700
+    print("PASS: old schema migrates additively, legacy events cleared, retention prunes old batches/logs only")
+
+
+async def test_log_privacy_and_permissions():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        md, html = make_files(tmp, "logpriv")
+
+        async def runner(task, prompt):
+            return {"returncode": 0, "stdout": success_output("done", "日志", md, html),
+                    "stderr": "stderr-line", "raw_stdout": "SECRET-RAW-TOOL-OUTPUT"}
+
+        transport = FakeTransport()
+        orch = make_orchestrator(tmp, runner=runner, transport=transport)
+        await orch.bind_adapter(transport)
+        await orch.pre_dispatch(make_event("归档 https://example.com/secret?token=abc", message_id="m-log"), FakeGateway())
+        await wait_closed(orch, 1)
+        task = _query(orch, "SELECT log_path FROM tasks WHERE batch_id=1")[0]
+        log_path = Path(task["log_path"])
+        assert log_path.is_file()
+        assert (log_path.stat().st_mode & 0o777) == 0o600
+        assert (orch.log_dir.stat().st_mode & 0o777) == 0o700
+        text = log_path.read_text(encoding="utf-8")
+        assert "SECRET-RAW-TOOL-OUTPUT" not in text and "SCRIBE-MULTITASK" not in text and "token=abc" not in text, text
+        assert "exit=0" in text and "stderr-line" in text
+        await orch.stop()
+    print("PASS: worker logs are 600/dir 700 and omit prompt, raw stream output and secrets")
+
+
+async def test_result_card_layout_and_empty_attachments():
+    tasks = [{"index": i, "status": "done", "title": f"title-{i}", "url": f"https://example.com/{i}",
+              "summary": "S" * 300, "path": f"/vault/a-{i}.md", "html_state": "none",
+              "html_path": "", "html_error": ""} for i in range(1, 30)]
+    snapshot = {"batch_id": 1, "elapsed": 5, "total": len(tasks), "tasks": tasks,
+                "steps": [], "total_steps": 0}
+    card = cards.batch_result_card(snapshot)
+    body = card["body"]["elements"]
+    text = json.dumps(card, ensure_ascii=False)
+    assert "HTML 附件：" not in text
+    assert len(body) == 30, len(body)
+    for i in range(1, 30):
+        assert text.count(f"**{i}. ") == 1, i
+    with_attachments = dict(snapshot, attachments={"total": 0, "sent": 0, "pending": 0, "failed": 0})
+    assert "HTML 附件：" not in json.dumps(cards.batch_result_card(with_attachments), ensure_ascii=False)
+    with_attachments["attachments"] = {"total": 1, "sent": 1, "pending": 0, "failed": 0}
+    assert "HTML 附件：共 1 份" in json.dumps(cards.batch_result_card(with_attachments), ensure_ascii=False)
+    # Small sequential tasks keep the resize loop idempotent even without an attachments key.
+    small = {"batch_id": 1, "elapsed": 5, "total": 2, "tasks": tasks[:2], "steps": [], "total_steps": 0}
+    small_body = cards.batch_result_card(small)["body"]["elements"]
+    assert len(small_body) == 3, len(small_body)
+    print("PASS: result card resize keeps one row per task and hides empty attachments note")
+
+
 async def main():
     await test_helpers()
     await test_interception_guards()
@@ -1301,6 +1567,13 @@ async def main():
     await test_card_uuid_survives_db_reset_without_feishu_collision()
     await test_progress_count_semantics_and_live_updates()
     await test_worker_stream_json_tool_steps()
+    await test_replay_after_close_creates_no_empty_batch()
+    await test_finalize_failure_keeps_closing_and_restart_redelivers()
+    await test_concurrent_progress_refresh_serialized()
+    await test_parallel_tool_call_matching()
+    await test_schema_migration_and_retention()
+    await test_log_privacy_and_permissions()
+    await test_result_card_layout_and_empty_attachments()
     await test_insert_while_running_and_grace_boundary()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()

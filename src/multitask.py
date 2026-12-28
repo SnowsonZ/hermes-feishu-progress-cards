@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -38,6 +39,8 @@ UUID_NAMESPACE = uuid.UUID("7a0d23d6-6f1e-4e5f-9a0b-7a8f4f3c2d11")
 
 TASK_ACTIVE = ("queued", "running")
 TASK_TERMINAL = ("done", "reused", "failed")
+SCHEMA_VERSION = 1
+STREAM_EVENT_TYPES = {"system", "text", "tool_use", "tool_result", "result"}
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
@@ -54,6 +57,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "worker_profile": "",
     "worker_extra_args": (),
     "worker_cwd": "",
+    "history_retention_days": 30.0,
 }
 
 
@@ -63,6 +67,24 @@ def _now() -> float:
 
 def _platform_value(value: Any) -> str:
     return str(getattr(value, "value", value) or "").lower()
+
+
+def parse_stream_line(line: str) -> Optional[dict[str, Any]]:
+    stripped = (line or "").strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        obj = json.loads(stripped)
+    except Exception:
+        return None
+    if isinstance(obj, dict) and obj.get("type") in STREAM_EVENT_TYPES:
+        return obj
+    return None
+
+
+def _log_text(value: Any, limit: int = 4000) -> str:
+    text = str(value or "")
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 def stable_uuid(*parts: Any) -> str:
@@ -276,6 +298,7 @@ class Orchestrator:
             "worker_profile": str(raw.get("worker_profile") or ""),
             "worker_extra_args": extra_args,
             "worker_cwd": str(raw.get("worker_cwd") or ""),
+            "history_retention_days": as_float("history_retention_days", 0.0),
         }
 
     # ── database ─────────────────────────────────────────────────────────
@@ -360,11 +383,43 @@ class Orchestrator:
                 CREATE INDEX IF NOT EXISTS idx_task_events_batch ON task_events(batch_id, id);
                 """
             )
-            event_cols = {row[1] for row in conn.execute("PRAGMA table_info(task_events)")}
-            if "call_id" not in event_cols:
-                conn.execute("ALTER TABLE task_events ADD COLUMN call_id TEXT NOT NULL DEFAULT ''")
+            for table, columns in {
+                "batches": {
+                    "thread_id": "TEXT", "session_key": "TEXT", "closed_at": "REAL",
+                    "progress_card_id": "TEXT", "progress_message_id": "TEXT",
+                    "progress_sequence": "INTEGER NOT NULL DEFAULT 0", "progress_revision": "TEXT",
+                    "result_card_id": "TEXT", "result_message_id": "TEXT",
+                    "result_sequence": "INTEGER NOT NULL DEFAULT 0", "result_revision": "TEXT",
+                    "result_sent": "INTEGER NOT NULL DEFAULT 0",
+                    "result_fallback": "INTEGER NOT NULL DEFAULT 0",
+                    "attachments_done": "INTEGER NOT NULL DEFAULT 0",
+                },
+                "tasks": {
+                    "title": "TEXT", "attempts": "INTEGER NOT NULL DEFAULT 0",
+                    "recoveries": "INTEGER NOT NULL DEFAULT 0",
+                    "next_attempt_at": "REAL NOT NULL DEFAULT 0", "started_at": "REAL",
+                    "finished_at": "REAL", "worker_pid": "INTEGER", "result_kind": "TEXT",
+                    "summary": "TEXT", "md_path": "TEXT", "html_path": "TEXT", "error": "TEXT",
+                    "dedupe_of": "INTEGER", "html_state": "TEXT NOT NULL DEFAULT 'none'",
+                    "html_error": "TEXT", "log_path": "TEXT",
+                },
+                "task_events": {"call_id": "TEXT NOT NULL DEFAULT ''"},
+            }.items():
+                existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for column, ddl in columns.items():
+                    if column not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            # v0.2.5 dropped task lifecycle events; remove legacy rows and orphan events.
+            conn.execute("DELETE FROM task_events WHERE kind != 'tool'")
+            conn.execute("DELETE FROM task_events WHERE batch_id NOT IN (SELECT id FROM batches)")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         self._db_ready = True
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(str(self.db_path) + suffix, 0o600)
+            except OSError:
+                pass
 
     def _kill_stale_worker(self, task_id: int, pid: Optional[int]) -> None:
         if not pid:
@@ -410,46 +465,64 @@ class Orchestrator:
                     )
             # A crash during upload may have happened before or after Feishu accepted it; retry once.
             conn.execute("UPDATE tasks SET html_state='pending', updated_at=? WHERE html_state='sending'", (now,))
-            # closing batches with unsent result can finish; closed batches are already complete.
-            conn.execute("UPDATE batches SET status='open', updated_at=? WHERE status='closing' AND result_sent=0", (now,))
+            # closing batches and older closed batches without a delivered result can finish now.
+            conn.execute(
+                "UPDATE batches SET status='open', updated_at=? "
+                "WHERE status IN ('closing','closed') AND result_sent=0", (now,)
+            )
             open_batches = [r["id"] for r in conn.execute("SELECT id FROM batches WHERE status IN ('open','closing') ORDER BY id")]
             conn.commit()
-        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self._prune_history_sync()
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.log_dir, 0o700)
+            for path in self.log_dir.iterdir():
+                if path.is_file():
+                    with suppress(OSError):
+                        os.chmod(path, 0o600)
+        except OSError:
+            pass
         return open_batches
 
-    @staticmethod
-    def _fallback_tool_detail(tool: str, args: dict[str, Any]) -> str:
-        if not isinstance(args, dict):
-            return ""
-        if tool == "skill_view":
-            name = args.get("name")
-            file_path = args.get("file_path")
-            parts = [str(x) for x in (name, file_path) if isinstance(x, str) and x]
-            return " · ".join(parts)
-        if tool in {"read_file", "write_file", "patch"}:
-            value = args.get("path") or args.get("file_path")
-            return str(value) if isinstance(value, str) else ""
-        if tool == "web_search":
-            q = args.get("query")
-            return q if isinstance(q, str) else ""
-        if tool == "terminal":
-            cmd = args.get("command")
-            return line_text(cmd, 120) if isinstance(cmd, str) else ""
-        if tool == "browser_navigate":
-            url = args.get("url")
-            return str(url) if isinstance(url, str) else ""
-        if tool == "web_extract":
-            urls = args.get("urls")
-            if isinstance(urls, list) and urls:
-                return str(urls[0])
-        return ""
+    def _prune_history_sync(self) -> None:
+        days = float(self.settings.get("history_retention_days", 0) or 0)
+        if days <= 0:
+            return
+        cutoff = _now() - days * 86400
+        try:
+            with self._connect() as conn:
+                expired = [int(row["id"]) for row in conn.execute(
+                    "SELECT id FROM batches WHERE status='closed' AND result_sent=1 "
+                    "AND COALESCE(closed_at, updated_at) < ?", (cutoff,)
+                ).fetchall()]
+                for batch_id in expired:
+                    conn.execute("DELETE FROM task_events WHERE batch_id=?", (batch_id,))
+                    conn.execute("DELETE FROM tasks WHERE batch_id=?", (batch_id,))
+                    conn.execute("DELETE FROM batches WHERE id=?", (batch_id,))
+                conn.commit()
+        except Exception:
+            logger.debug("multitask history prune skipped", exc_info=True)
+        try:
+            for path in self.log_dir.iterdir():
+                if not path.is_file():
+                    continue
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    continue
+        except FileNotFoundError:
+            pass
+        except Exception:
+            logger.debug("multitask log prune skipped", exc_info=True)
 
     def _tool_detail(self, tool: str, args: dict[str, Any]) -> str:
         try:
             from .details import tool_detail
             return tool_detail(tool, args)
         except Exception:
-            return self._fallback_tool_detail(tool, args)
+            logger.debug("tool detail unavailable", exc_info=True)
+            return ""
 
     def _record_tool_event(self, task: dict[str, Any], phase: str, tool_name: str,
                            args: dict[str, Any], call_id: str, failed: bool = False) -> None:
@@ -470,10 +543,11 @@ class Orchestrator:
                         "SELECT id, text FROM task_events WHERE batch_id=? AND task_id=? AND call_id=? AND kind='tool' "
                         "ORDER BY id DESC LIMIT 1", (batch_id, task_id, call_id),
                     ).fetchone()
-                if existing is None:
+                else:
                     existing = conn.execute(
                         "SELECT id, text FROM task_events WHERE batch_id=? AND task_id=? AND kind='tool' "
-                        "AND status='running' ORDER BY id DESC LIMIT 1", (batch_id, task_id),
+                        "AND status='running' AND (text=? OR text LIKE ?) ORDER BY id DESC LIMIT 1",
+                        (batch_id, task_id, label, label + " → %"),
                     ).fetchone()
             if phase == "start":
                 if call_id:
@@ -517,23 +591,16 @@ class Orchestrator:
         final_text: Optional[str] = None
         is_stream = False
         for line in (text or "").splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("{"):
+            obj = parse_stream_line(line)
+            if obj is None:
                 continue
-            try:
-                obj = json.loads(stripped)
-            except Exception:
-                continue
-            if not isinstance(obj, dict):
-                continue
+            is_stream = True
+            events.append(obj)
             typ = obj.get("type")
-            if typ in {"system", "text", "tool_use", "tool_result", "result"}:
-                is_stream = True
-                events.append(obj)
-                if typ == "text":
-                    texts.append(str(obj.get("text") or ""))
-                elif typ == "result":
-                    final_text = str(obj.get("text") or "")
+            if typ == "text":
+                texts.append(str(obj.get("text") or ""))
+            elif typ == "result":
+                final_text = str(obj.get("text") or "")
         if is_stream:
             return True, final_text if final_text is not None else "".join(texts), events
         return False, text, []
@@ -622,7 +689,7 @@ class Orchestrator:
             loop.call_soon_threadsafe(lambda: loop.create_task(self._close_async()))
         else:
             for proc in list(self._procs.values()):
-                with contextlib_suppress():
+                with suppress(Exception):
                     proc.kill()
 
     # ── ingress ──────────────────────────────────────────────────────────
@@ -720,22 +787,10 @@ class Orchestrator:
             unique_urls.append(url)
         created: list[int] = []
         duplicate_ids: list[int] = []
+        affected_batches: set[int] = set()
+        batch_id: Optional[int] = None
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            batch = conn.execute(
-                "SELECT * FROM batches WHERE chat_id=? AND status='open' ORDER BY id DESC LIMIT 1",
-                (chat_id,),
-            ).fetchone()
-            if batch is None:
-                cur = conn.execute(
-                    "INSERT INTO batches(chat_id, thread_id, session_key, status, created_at, updated_at) "
-                    "VALUES(?,?,?,'open',?,?)",
-                    (chat_id, thread_id, session_key, now, now),
-                )
-                batch_id = int(cur.lastrowid)
-            else:
-                batch_id = int(batch["id"])
-                conn.execute("UPDATE batches SET updated_at=? WHERE id=?", (now, batch_id))
             for url in unique_urls:
                 source_key = normalize_source_key(url)
                 existing_message = conn.execute(
@@ -743,9 +798,23 @@ class Orchestrator:
                     (chat_id, message_id, source_key),
                 ).fetchone()
                 if existing_message:
-                    batch_id = int(existing_message["batch_id"])
                     duplicate_ids.append(int(existing_message["id"]))
                     continue
+                if batch_id is None:
+                    batch = conn.execute(
+                        "SELECT * FROM batches WHERE chat_id=? AND status='open' ORDER BY id DESC LIMIT 1",
+                        (chat_id,),
+                    ).fetchone()
+                    if batch is None:
+                        cur = conn.execute(
+                            "INSERT INTO batches(chat_id, thread_id, session_key, status, created_at, updated_at) "
+                            "VALUES(?,?,?,'open',?,?)",
+                            (chat_id, thread_id, session_key, now, now),
+                        )
+                        batch_id = int(cur.lastrowid)
+                    else:
+                        batch_id = int(batch["id"])
+                        conn.execute("UPDATE batches SET updated_at=? WHERE id=?", (now, batch_id))
                 canonical = conn.execute(
                     "SELECT id FROM tasks WHERE batch_id=? AND source_key=? AND dedupe_of IS NULL ORDER BY id LIMIT 1",
                     (batch_id, source_key),
@@ -758,12 +827,18 @@ class Orchestrator:
                 )
                 new_id = int(cur.lastrowid)
                 created.append(new_id)
+                affected_batches.add(batch_id)
             conn.commit()
+        if batch_id is None and duplicate_ids:
+            with self._connect() as conn:
+                row = conn.execute("SELECT batch_id FROM tasks WHERE id=?", (duplicate_ids[0],)).fetchone()
+                batch_id = int(row["batch_id"]) if row else None
         if created:
-            self._cancel_finalize(batch_id)
-            self._schedule_card("progress", batch_id)
+            for bid in affected_batches:
+                self._cancel_finalize(bid)
+                self._schedule_card("progress", bid)
             self._pump()
-        return {"batch_id": batch_id, "task_ids": created, "existing_ids": duplicate_ids, "urls": unique_urls}
+        return {"batch_id": batch_id or 0, "task_ids": created, "existing_ids": duplicate_ids, "urls": unique_urls}
 
     # ── task scheduling ──────────────────────────────────────────────────
     def _cancel_finalize(self, batch_id: int) -> None:
@@ -807,7 +882,6 @@ class Orchestrator:
         except Exception:
             logger.debug("failed to persist worker pid", exc_info=True)
         task_dict = dict(task)
-        raw_lines: list[str] = []
         plain_lines: list[str] = []
         text_parts: list[str] = []
         result_text: Optional[str] = None
@@ -821,29 +895,22 @@ class Orchestrator:
                 if not line:
                     break
                 chunk = line.decode("utf-8", errors="replace")
-                raw_lines.append(chunk)
-                stripped = chunk.strip()
-                if not stripped:
+                obj = parse_stream_line(chunk)
+                if obj is not None:
+                    stream_seen = True
+                    typ = obj.get("type")
+                    if typ in ("tool_use", "tool_result"):
+                        try:
+                            self._apply_stream_event(task_dict, obj)
+                        except Exception:
+                            logger.debug("failed to record worker tool event", exc_info=True)
+                    elif typ == "text":
+                        text_parts.append(str(obj.get("text") or ""))
+                    elif typ == "result":
+                        result_text = str(obj.get("text") or "")
                     continue
-                if stripped.startswith("{"):
-                    try:
-                        obj = json.loads(stripped)
-                    except Exception:
-                        obj = None
-                    if isinstance(obj, dict) and obj.get("type") in {"system", "text", "tool_use", "tool_result", "result"}:
-                        stream_seen = True
-                        typ = obj.get("type")
-                        if typ in ("tool_use", "tool_result"):
-                            try:
-                                self._apply_stream_event(task_dict, obj)
-                            except Exception:
-                                logger.debug("failed to record worker tool event", exc_info=True)
-                        elif typ == "text":
-                            text_parts.append(str(obj.get("text") or ""))
-                        elif typ == "result":
-                            result_text = str(obj.get("text") or "")
-                        continue
-                plain_lines.append(chunk)
+                if chunk.strip():
+                    plain_lines.append(chunk)
 
         stderr_reader = asyncio.create_task(proc.stderr.read()) if proc.stderr is not None else None
         try:
@@ -866,7 +933,6 @@ class Orchestrator:
             "returncode": proc.returncode,
             "stdout": stdout_text,
             "stderr": (stderr_bytes or b"").decode("utf-8", errors="replace"),
-            "raw_stdout": "".join(raw_lines),
             "stream_processed": stream_seen,
         }
 
@@ -1030,8 +1096,14 @@ class Orchestrator:
     def _write_log(self, task: dict[str, Any], payload: str) -> str:
         try:
             self.log_dir.mkdir(parents=True, exist_ok=True)
+            with suppress(OSError):
+                os.chmod(self.log_dir, 0o700)
             path = self.log_dir / f"task-{task['id']}-attempt-{task.get('attempts', 1)}.log"
-            path.write_text(payload, encoding="utf-8")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            with suppress(OSError):
+                os.chmod(path, 0o600)
             return str(path)
         except Exception:
             return ""
@@ -1043,7 +1115,6 @@ class Orchestrator:
             prompt, result_awaitable = self._worker_prompt_and_run(task)  # type: ignore[arg-type]
             result = await asyncio.wait_for(result_awaitable, timeout=float(self.settings["worker_timeout_seconds"]))
             stdout = str(result.get("stdout") or "")
-            raw_stdout = str(result.get("raw_stdout", stdout))
             stderr = str(result.get("stderr") or "")
             code = int(result.get("returncode", result.get("exit_code", 0)) or 0)
             if not result.get("stream_processed"):
@@ -1055,7 +1126,11 @@ class Orchestrator:
                         except Exception:
                             logger.debug("failed to record worker tool event", exc_info=True)
                     stdout = final_text
-            log_path = self._write_log(task, f"prompt:\n{prompt}\n\nexit={code}\n\nstdout:\n{raw_stdout}\n\nstderr:\n{stderr}\n")
+            log_path = self._write_log(
+                task,
+                f"task={tid} attempt={task.get('attempts', 1)} exit={code}\n\n"
+                f"stdout:\n{_log_text(stdout)}\n\nstderr:\n{_log_text(stderr)}\n",
+            )
             if code != 0:
                 snippet = line_text(stderr.strip() or stdout.strip() or f"exit {code}", 180)
                 raise RuntimeError(f"worker exit {code}: {snippet}")
@@ -1078,9 +1153,6 @@ class Orchestrator:
         now = _now()
         status = parsed["status"]
         with self._connect() as conn:
-            task_row = conn.execute("SELECT batch_id, url FROM tasks WHERE id=?", (tid,)).fetchone()
-            batch_id = int(task_row["batch_id"]) if task_row else 0
-            source = f"任务 #{tid}"
             if status == "failed":
                 error_text = parsed["error"] or "worker 报告失败"
                 conn.execute(
@@ -1124,12 +1196,11 @@ class Orchestrator:
     async def _retry_or_fail(self, tid: int, error: str) -> None:
         now = _now()
         with self._connect() as conn:
-            row = conn.execute("SELECT batch_id, attempts, url FROM tasks WHERE id=?", (tid,)).fetchone()
+            row = conn.execute("SELECT batch_id, attempts FROM tasks WHERE id=?", (tid,)).fetchone()
             if row is None:
                 return
             attempts = int(row["attempts"] or 0)
             max_retries = int(self.settings["max_retries"])
-            source = f"任务 #{tid}"
             if attempts <= max_retries:
                 delay = float(self.settings["retry_backoff_seconds"]) * (2 ** max(0, attempts - 1))
                 conn.execute(
@@ -1234,13 +1305,6 @@ class Orchestrator:
             loop = self._loop
         loop.call_soon_threadsafe(self._card_event.set)
 
-    def _wake_card_loop(self) -> None:
-        if self._card_event is not None and self._loop is not None and not self._loop.is_closed():
-            try:
-                self._loop.call_soon_threadsafe(self._card_event.set)
-            except RuntimeError:
-                pass
-
     async def _card_loop(self) -> None:
         assert self._card_event is not None
         while not self._stopping:
@@ -1294,6 +1358,12 @@ class Orchestrator:
         return {"thread_id": thread_id} if thread_id else None
 
     async def _refresh_progress(self, batch_id: int) -> None:
+        if self._card_lock is None:
+            return
+        async with self._card_lock:
+            await self._refresh_progress_locked(batch_id)
+
+    async def _refresh_progress_locked(self, batch_id: int) -> None:
         if self._transport is None:
             return
         snapshot = self._snapshot(batch_id)
@@ -1335,22 +1405,27 @@ class Orchestrator:
                 )
                 conn.commit()
             return
-        async with self._card_lock:  # type: ignore[union-attr]
-            with self._connect() as conn:
-                current = conn.execute("SELECT progress_sequence FROM batches WHERE id=?", (batch_id,)).fetchone()
-                sequence = int(current["progress_sequence"] or 0) + 1
-                conn.execute("UPDATE batches SET progress_sequence=?, updated_at=? WHERE id=?", (sequence, _now(), batch_id))
-                conn.commit()
-            await self._retry_call(
-                "update progress card",
-                lambda: self._transport.mt_update_card(card_id, sequence, payload),
-                int(self.settings["card_api_retries"]),
-            )
-            with self._connect() as conn:
-                conn.execute("UPDATE batches SET progress_revision=?, updated_at=? WHERE id=?", (revision, _now(), batch_id))
-                conn.commit()
+        with self._connect() as conn:
+            current = conn.execute("SELECT progress_sequence FROM batches WHERE id=?", (batch_id,)).fetchone()
+            sequence = int(current["progress_sequence"] or 0) + 1
+            conn.execute("UPDATE batches SET progress_sequence=?, updated_at=? WHERE id=?", (sequence, _now(), batch_id))
+            conn.commit()
+        await self._retry_call(
+            "update progress card",
+            lambda: self._transport.mt_update_card(card_id, sequence, payload),
+            int(self.settings["card_api_retries"]),
+        )
+        with self._connect() as conn:
+            conn.execute("UPDATE batches SET progress_revision=?, updated_at=? WHERE id=?", (revision, _now(), batch_id))
+            conn.commit()
 
-    async def _refresh_result_card(self, batch_id: int, *, force: bool = False) -> None:
+    async def _refresh_result_card(self, batch_id: int) -> None:
+        if self._card_lock is None:
+            return
+        async with self._card_lock:
+            await self._refresh_result_card_locked(batch_id)
+
+    async def _refresh_result_card_locked(self, batch_id: int) -> None:
         if self._transport is None:
             return
         snapshot = self._snapshot(batch_id)
@@ -1364,24 +1439,23 @@ class Orchestrator:
         if batch["result_revision"] == revision:
             return
         payload = batch_result_card(snapshot, display_name=self.display_name)
-        async with self._card_lock:  # type: ignore[union-attr]
-            with self._connect() as conn:
-                current = conn.execute("SELECT result_sequence FROM batches WHERE id=?", (batch_id,)).fetchone()
-                sequence = int(current["result_sequence"] or 0) + 1
-                conn.execute("UPDATE batches SET result_sequence=?, updated_at=? WHERE id=?", (sequence, _now(), batch_id))
-                conn.commit()
-            try:
-                await self._retry_call(
-                    "update result card",
-                    lambda: self._transport.mt_update_card(batch["result_card_id"], sequence, payload),
-                    int(self.settings["card_api_retries"]),
-                )
-            except Exception:
-                logger.warning("Scribe multitask result card update failed for batch %s", batch_id, exc_info=True)
-                return
-            with self._connect() as conn:
-                conn.execute("UPDATE batches SET result_revision=?, updated_at=? WHERE id=?", (revision, _now(), batch_id))
-                conn.commit()
+        with self._connect() as conn:
+            current = conn.execute("SELECT result_sequence FROM batches WHERE id=?", (batch_id,)).fetchone()
+            sequence = int(current["result_sequence"] or 0) + 1
+            conn.execute("UPDATE batches SET result_sequence=?, updated_at=? WHERE id=?", (sequence, _now(), batch_id))
+            conn.commit()
+        try:
+            await self._retry_call(
+                "update result card",
+                lambda: self._transport.mt_update_card(batch["result_card_id"], sequence, payload),
+                int(self.settings["card_api_retries"]),
+            )
+        except Exception:
+            logger.warning("Scribe multitask result card update failed for batch %s", batch_id, exc_info=True)
+            return
+        with self._connect() as conn:
+            conn.execute("UPDATE batches SET result_revision=?, updated_at=? WHERE id=?", (revision, _now(), batch_id))
+            conn.commit()
 
     def _fallback_result_text(self, snapshot: dict[str, Any]) -> str:
         counts = {"done": 0, "reused": 0, "failed": 0, "queued": 0, "running": 0}
@@ -1432,15 +1506,30 @@ class Orchestrator:
             # 3. HTML attachments: one per unique completed/reused archive.
             await self._deliver_attachments(batch_id)
             # 4. Refresh result card with final attachment states.
-            await self._refresh_result_card(batch_id, force=True)
+            await self._refresh_result_card(batch_id)
         finally:
-            with self._connect() as conn:
-                conn.execute(
-                    "UPDATE batches SET status='closed', closed_at=COALESCE(closed_at, ?), updated_at=? WHERE id=?",
-                    (_now(), _now(), batch_id),
-                )
-                conn.commit()
-            logger.info("Scribe multitask batch %s finalized", batch_id)
+            sent = False
+            try:
+                with self._connect() as conn:
+                    row = conn.execute("SELECT result_sent FROM batches WHERE id=?", (batch_id,)).fetchone()
+                    sent = bool(row and row["result_sent"])
+                    if sent:
+                        conn.execute(
+                            "UPDATE batches SET status='closed', closed_at=COALESCE(closed_at, ?), updated_at=? WHERE id=?",
+                            (_now(), _now(), batch_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE batches SET status='closing', updated_at=? WHERE id=? AND status != 'closed'",
+                            (_now(), batch_id),
+                        )
+                    conn.commit()
+            except Exception:
+                logger.debug("Scribe multitask finalize status update failed", exc_info=True)
+            if sent:
+                logger.info("Scribe multitask batch %s finalized", batch_id)
+            else:
+                logger.warning("Scribe multitask batch %s result was not delivered; keeping closing for retry", batch_id)
 
     async def _send_result_card(self, batch_id: int) -> None:
         snapshot = self._snapshot(batch_id)
@@ -1547,16 +1636,6 @@ class Orchestrator:
         with self._connect() as conn:
             conn.execute("UPDATE batches SET attachments_done=1, updated_at=? WHERE id=?", (_now(), batch_id))
             conn.commit()
-
-
-class contextlib_suppress:
-    """Tiny local suppress context (avoids importing contextlib only for close_now)."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return True
 
 
 # Re-export for tests and integrations that want to inspect prompt format.

@@ -17,6 +17,7 @@ from .details import TERMINAL_HISTORY_COLUMNS, browser_result_url, terminal_prev
 
 logger = logging.getLogger(__name__)
 UPDATE_INTERVAL = 0.8
+READY_TIMEOUT = 15.0
 ACK_UNCERTAIN = "scribe_card_ack_uncertain"
 
 _cardkit_module = None
@@ -236,7 +237,11 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             if state is None or state.adapter is not self or state.chat_id != chat_id:
                 return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
             # Keep the progress card first even if the model finishes before CardKit responds.
-            await state.ready.wait()
+            try:
+                await asyncio.wait_for(state.ready.wait(), timeout=READY_TIMEOUT)
+            except asyncio.TimeoutError:
+                logger.warning("Scribe progress card was not ready in time; using official delivery")
+                return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
             card = result_card(content, display_name=display_name)
             if (not state.card_id or state.result_card_rejected or not content.strip()
                     or len(_json(card).encode("utf-8")) > MAX_RESULT_BYTES):
@@ -345,7 +350,14 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                 state.progress.finish(status)
                 state.closed = True
                 state.changed.set()
-            await asyncio.wait((state.task,))
+            try:
+                await asyncio.wait_for(state.task, timeout=READY_TIMEOUT)
+            except asyncio.TimeoutError:
+                logger.warning("Scribe progress card task did not finish in time")
+                state.task.cancel()
+            except asyncio.CancelledError:
+                if not state.task.cancelled():
+                    raise
 
     return ScribeCardsAdapter, {
         "on_interim_message": commentary,

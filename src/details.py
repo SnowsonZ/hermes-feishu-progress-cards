@@ -144,7 +144,10 @@ def tool_detail(tool, args):
         name, path = args.get("name"), display_path(args.get("file_path"))
         return " · ".join(filter(None, (name if isinstance(name, str) else "", path)))
     if tool == "terminal" and isinstance(args.get("command"), str):
-        from agent.redact import redact_approval_display
+        try:
+            from agent.redact import redact_approval_display
+        except Exception:
+            return ""  # Never show an unredacted command when the redactor is unavailable.
         return redact_approval_display(args["command"], force=True)
     return ""
 

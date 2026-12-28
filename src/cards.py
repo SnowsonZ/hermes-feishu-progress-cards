@@ -75,6 +75,16 @@ def column_set(elements, *, element_id=None, padding=None, spacing="4px"):
     return container
 
 
+def history_header(total):
+    return {
+        "title": plain(f"{total} 步"),
+        "padding": "6px 8px 6px 8px",
+        "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined", "color": "grey", "size": "14px 14px"},
+        "icon_position": "right",
+        "icon_expanded_angle": 180,
+    }
+
+
 @dataclass(frozen=True)
 class ProgressView:
     status: str
@@ -92,13 +102,7 @@ class ProgressView:
         )
 
     def history_header(self):
-        return {
-            "title": plain(f"{self.total} 步"),
-            "padding": "6px 8px 6px 8px",
-            "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined", "color": "grey", "size": "14px 14px"},
-            "icon_position": "right",
-            "icon_expanded_angle": 180,
-        }
+        return history_header(self.total)
 
 
 @dataclass
@@ -334,31 +338,6 @@ def _progress_summary_row(elapsed, count):
     }
 
 
-def _progress_row(task):
-    index = task.get("index", 0)
-    status = task.get("status", "queued")
-    label = BATCH_TASK_LABELS.get(status, status)
-    title = str(task.get("title") or "").strip()
-    url = str(task.get("url") or "").strip()
-    heading = safe_markdown(line_text(title or url or "（无标题）", 72))
-    content = f"**{index}. {label}**  {heading}"
-    if status == "failed" and task.get("error"):
-        content += f"\n错误：{safe_markdown(line_text(str(task['error']), 80))}"
-    elif status in {"done", "reused"} and task.get("path"):
-        content += f"\n归档：`{line_text(str(task['path']), 90)}`"
-    return markdown(None, content)
-
-
-def _history_header(total):
-    return {
-        "title": plain(f"{total} 步"),
-        "padding": "6px 8px 6px 8px",
-        "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined", "color": "grey", "size": "14px 14px"},
-        "icon_position": "right",
-        "icon_expanded_angle": 180,
-    }
-
-
 def _batch_progress_document(snapshot, *, display_name, status, elements):
     return _card(status, display_name, STATUS[status][0], [elements], padding="0px", vertical_spacing="0px")
 
@@ -372,14 +351,14 @@ def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
 
     Header status tag, elapsed duration and collapsed history panel keep the existing
     ``process_card`` semantics/ids; the top line shows elapsed followed by the minimal
-    completed/total task count (multitask_outlined icon), there is no per-task list,
+    completed/total task count (edit-discription_outlined notebook+pen icon), there is no per-task list,
     and history keeps the old 40-step / 27 KB bounds.
     """
     total, counts = _batch_counts(snapshot)
     status = _batch_status(counts)
     elapsed = markdown("elapsed", _duration_text(snapshot.get("elapsed", 0)), icon="time_outlined")
     elapsed["text_size"] = "notation"
-    progress_count = markdown("progress_count", _progress_count_text(counts, total), icon="multitask_outlined")
+    progress_count = markdown("progress_count", _progress_count_text(counts, total), icon="edit-discription_outlined")
     progress_count["text_size"] = "notation"
     summary_row = _progress_summary_row(elapsed, progress_count)
 
@@ -395,7 +374,7 @@ def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
         panel = {
             "tag": "collapsible_panel", "element_id": "history_panel", "expanded": expanded,
             "border": {"color": "grey", "corner_radius": "8px"}, "padding": "4px 8px 8px 8px",
-            "header": _history_header(panel_total),
+            "header": history_header(panel_total),
             "elements": history_rows or [markdown(None, BATCH_PROGRESS_FALLBACK)],
         }
         details = column_set([summary_row, panel], padding="12px 16px 12px 16px")
@@ -459,30 +438,31 @@ def _result_row(task, summary_limit, path_limit):
 def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
     total, counts = _batch_counts(snapshot)
     label, template = _result_label(counts)
-    attachments = snapshot.get("attachments", {})
-    elements = [markdown(None, _overview_line(snapshot, counts))]
-    if attachments:
+    attachments = snapshot.get("attachments") or {}
+    header_elements = [markdown(None, _overview_line(snapshot, counts))]
+    attachment_values = [int(attachments.get(key, 0) or 0) for key in ("total", "sent", "pending", "failed")]
+    if any(attachment_values):
         note = (f"HTML 附件：共 {attachments.get('total', 0)} 份 · "
                 f"已发送 {attachments.get('sent', 0)} · 待发送 {attachments.get('pending', 0)} · "
                 f"失败 {attachments.get('failed', 0)}")
-        elements.append(markdown(None, note))
+        header_elements.append(markdown(None, note))
     tasks = snapshot.get("tasks", [])
-    summary_limit, path_limit = 180, 110
-    for task in tasks:
-        elements.append(_result_row(task, summary_limit, path_limit))
+    footer_elements = []
     if counts["queued"] or counts["running"]:
-        elements.append(markdown(None, "仍有任务执行中；完成前不会发送最终结果卡片。"))
+        footer_elements.append(markdown(None, "仍有任务执行中；完成前不会发送最终结果卡片。"))
+    summary_limit, path_limit = 180, 110
 
-    def encoded_size():
-        return len(json.dumps(_batch_card(display_name, label, template, elements), ensure_ascii=False).encode("utf-8"))
+    def build(detail_rows):
+        return _batch_card(display_name, label, template, header_elements + detail_rows + footer_elements)
 
+    detail_rows = [_result_row(task, summary_limit, path_limit) for task in tasks]
     # Fit within Feishu's card limit without losing per-task titles/status/paths.
     for limit in (120, 80, 40, 0):
-        if encoded_size() <= MAX_RESULT_BYTES:
+        if len(json.dumps(build(detail_rows), ensure_ascii=False).encode("utf-8")) <= MAX_RESULT_BYTES:
             break
         detail_rows = [_result_row(task, limit, 80) for task in tasks]
-        elements = elements[:2] + detail_rows + elements[2 + len(tasks):]
-    if encoded_size() > MAX_RESULT_BYTES:
+    document = build(detail_rows)
+    if len(json.dumps(document, ensure_ascii=False).encode("utf-8")) > MAX_RESULT_BYTES:
         # Extremely large batch: keep every task's title/status/path in compact rows.
         compact = []
         for task in tasks:
@@ -494,5 +474,5 @@ def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
             if tail:
                 line += f" — {safe_markdown(line_text(str(tail), 50))}"
             compact.append(markdown(None, line))
-        elements = elements[:2] + compact
-    return _batch_card(display_name, label, template, elements)
+        document = build(compact)
+    return document

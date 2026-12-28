@@ -1,7 +1,7 @@
 name: scribe-feishu-cards
 label: Scribe Feishu Cards
-version: 0.2.5
-requires_hermes: ">=1.0.0"
+version: 0.2.6
+requires_hermes: ">=1.1.0"
 description: Render one updating progress card and one final result card in Feishu or Lark direct messages, and aggregate multi-link archive tasks into one progress card and one result card.
 python_dependencies:
   - "lark-oapi>=1.7.5,<2"
@@ -55,7 +55,7 @@ config_schema:
     type: float
     default: 0.4
     label: Card update debounce (seconds)
-    description: Coalesce progress-card edits within this interval.
+    description: Coalesce multi-task progress-card edits within this interval (single-turn cards use 0.8s).
   card_api_retries:
     type: int
     default: 3
@@ -76,3 +76,18 @@ config_schema:
     default: ""
     label: Worker profile
     description: Hermes profile for isolated workers (empty uses this plugin's profile).
+  worker_extra_args:
+    type: str
+    default: ""
+    label: Extra worker arguments
+    description: Whitespace-separated extra CLI arguments appended to the worker command.
+  worker_cwd:
+    type: str
+    default: ""
+    label: Worker working directory
+    description: Working directory for isolated workers (empty uses the home directory).
+  history_retention_days:
+    type: int
+    default: 30
+    label: History retention (days)
+    description: Delete closed batch records, task events and worker logs older than this many days (0 keeps forever).

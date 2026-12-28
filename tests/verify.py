@@ -29,8 +29,10 @@ async def exercise():
     assert entry.plugin_name == "scribe-feishu-cards", entry
     assert registry.get_entry("feishu_doc_read") is not None
     adapter = entry.adapter_factory(PlatformConfig(enabled=True))
+    adapter_module = sys.modules[type(adapter).__module__]
     transport = []
     reject_cardkit = False
+    hang_progress_create = False
     result_failure = None
 
     def reply(**fields):
@@ -55,6 +57,8 @@ async def exercise():
     adapter._reactions_enabled = lambda: False
 
     async def call(fn, *args):
+        if hang_progress_create and fn is create:
+            await asyncio.Event().wait()
         return fn(*args)
 
     async def send_raw(**kwargs):
@@ -303,6 +307,25 @@ async def exercise():
     assert any("运行终端 → echo reload-check" in (row.get("content") or row.get("text", {}).get("content", ""))
                for row in rows), rows
     print("PASS: hooks stay connected to the live adapter after forced plugin rediscovery")
+
+    transport.clear()
+    previous_timeout = adapter_module.READY_TIMEOUT
+    adapter_module.READY_TIMEOUT = 0.2
+    hang_progress_create = True
+    adapter.set_message_handler(quick_reply)
+    try:
+        await asyncio.wait_for(
+            adapter._process_message_in_task(
+                MessageEvent(text="卡片挂起超时测试", source=source, message_id="hang-progress"), "hang-session"),
+            timeout=5,
+        )
+    finally:
+        hang_progress_create = False
+        adapter_module.READY_TIMEOUT = previous_timeout
+    timeouts = [item for item in transport if item[0] == "send_message"]
+    assert len(timeouts) == 1 and timeouts[0][1] in {"text", "post"}, transport
+    assert not [item for item in transport if item[0] == "create_entity"], transport
+    print("PASS: hung progress-card creation times out and final result uses official delivery")
     shutdown_plugin_stream_hook_dispatcher()
 
     config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
