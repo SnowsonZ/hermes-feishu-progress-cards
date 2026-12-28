@@ -489,6 +489,61 @@ async def test_insert_while_running_and_grace_boundary():
     print("PASS: tasks inserted while running queue in same batch; grace-window arrivals join; replay keeps finalize")
 
 
+async def test_card_uuid_survives_db_reset_without_feishu_collision():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        transport = FakeTransport()
+        data_dir = tmp / "data"
+
+        async def runner(task, prompt):
+            md, html = make_files(tmp, f"uuid-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", f"卡{uuid_text(task)}", md, html), "stderr": ""}
+
+        def uuid_text(task):
+            return task["id"]
+
+        orch1 = Orchestrator(data_dir, settings={"max_parallel": 1, "finalize_grace_seconds": 0.05,
+                                                 "card_update_interval_seconds": 0.01, "retry_backoff_seconds": 0,
+                                                 "max_retries": 1, "worker_timeout_seconds": 5,
+                                                 "card_api_retries": 2, "attachment_retries": 1},
+                             runner=runner, transport=transport)
+        await orch1.bind_adapter(transport)
+        gw = FakeGateway()
+        await orch1.pre_dispatch(make_event("https://example.com/first-incarnation", message_id="u-1"), gw)
+        await wait_closed(orch1, 1)
+        await wait_until(lambda: len(transport.sent_documents) == 1)
+        uuids_first = [m["uuid"] for m in transport.sent_messages]
+        assert len(uuids_first) == 2 and all(uuids_first), uuids_first
+        await orch1.stop()
+        # Simulate the approved retest reset: move away SQLite and start a fresh DB at the same path.
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(orch1.db_path) + suffix)
+            if p.exists():
+                p.unlink()
+        transport.cards.clear(); transport.create_calls.clear(); transport.update_calls.clear()
+        transport.sent_messages.clear(); transport.sent_documents.clear(); transport.sent_uuids.clear()
+
+        orch2 = Orchestrator(data_dir, settings={"max_parallel": 1, "finalize_grace_seconds": 0.05,
+                                                 "card_update_interval_seconds": 0.01, "retry_backoff_seconds": 0,
+                                                 "max_retries": 1, "worker_timeout_seconds": 5,
+                                                 "card_api_retries": 2, "attachment_retries": 1},
+                             runner=runner, transport=transport)
+        await orch2.bind_adapter(transport)
+        await orch2.pre_dispatch(make_event("https://example.com/second-incarnation", message_id="u-2"), gw)
+        await wait_closed(orch2, 1)
+        await wait_until(lambda: len(transport.sent_documents) == 1)
+        uuids_second = [m["uuid"] for m in transport.sent_messages]
+        assert len(uuids_second) == 2 and all(uuids_second), uuids_second
+        # New DB has batch id 1 again, but the card message uuids must differ from the first incarnation
+        # (Feishu suppresses same-uuid sends for an hour).
+        assert uuids_first[0] != uuids_second[0], (uuids_first, uuids_second)
+        assert uuids_first[1] != uuids_second[1], (uuids_first, uuids_second)
+        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
+        assert all(card["messages"] == 1 for card in transport.cards.values())
+        await orch2.stop()
+    print("PASS: resetting SQLite and reusing batch id does not collide with Feishu card uuid dedupe")
+
+
 async def test_default_parallel_six():
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
@@ -1027,6 +1082,7 @@ async def main():
     await test_batch_progress_card_shape_url_dedupe_and_bounds()
     await test_single_message_five_links_candidate_and_card_count()
     await test_mixed_multi_target_single_message()
+    await test_card_uuid_survives_db_reset_without_feishu_collision()
     await test_insert_while_running_and_grace_boundary()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()

@@ -82,8 +82,8 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
 - **聚合结果卡**：finalize 时创建并发送一次，汇总所有任务：计数（完成/复用旧档/失败/总数）、
   每项标题、来源 URL（未成功项）、摘要、归档路径、失败错误、HTML 附件发送状态。结果卡也使用
   CardKit 实体并原地更新：先发初始结果卡，HTML 附件投递后如有状态变化再更新同一结果卡的
-  附件计数/逐项状态；消息发送使用确定性 `uuid`（`uuid5(namespace, "result|batch_id")`），
-  创建/发送重试不会重复发第二条结果卡。
+  附件计数/逐项状态；消息发送使用确定性 `uuid`（含 batch_id 与 batch.created_at 批次世代时间戳），
+  同批次重试/重启不会重复发卡，清空 SQLite 后 batch_id 复用也不会撞上飞书 1 小时 uuid 去重窗口。
 - **HTML 附件与卡片关系**：结果卡是唯一聚合回执；HTML 阅读附件保持为独立飞书文件消息，
   finalize 期间按任务顺序逐份通过官方 `send_document` 发送（仅 `done/reused` 且存在真实
   HTML 文件；同源别名 `html_state=duplicate` 不重复发）。每份失败按 `attachment_retries` 重试，

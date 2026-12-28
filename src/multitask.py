@@ -1173,7 +1173,7 @@ class Orchestrator:
                 "send progress card",
                 lambda: self._transport.mt_send_card(
                     batch["chat_id"], card_id, metadata=self._card_metadata(batch),
-                    uuid_value=stable_uuid("progress", batch_id),
+                    uuid_value=stable_uuid("progress", batch_id, f"{float(batch['created_at']):.6f}"),
                 ),
                 int(self.settings["card_api_retries"]),
                 validator=lambda r: bool(getattr(r, "success", False)),
@@ -1316,7 +1316,7 @@ class Orchestrator:
                 "send result card",
                 lambda: self._transport.mt_send_card(
                     batch["chat_id"], card_id, metadata=self._card_metadata(batch),
-                    uuid_value=stable_uuid("result", batch_id),
+                    uuid_value=stable_uuid("result", batch_id, f"{float(batch['created_at']):.6f}"),
                 ),
                 int(self.settings["card_api_retries"]),
                 validator=lambda r: bool(getattr(r, "success", False)),
