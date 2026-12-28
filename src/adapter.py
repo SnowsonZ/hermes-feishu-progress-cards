@@ -181,7 +181,10 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                 return
             if isinstance(multitask, dict):
                 orchestrator = multitask.get("orchestrator")
-                if orchestrator is not None and orchestrator.has_active_batch(event.source.chat_id):
+                if orchestrator is not None and (
+                    orchestrator.has_active_batch(event.source.chat_id)
+                    or orchestrator.is_multitask_candidate(event)
+                ):
                     return
             if str(event.text or "").lstrip().startswith(("/", self.typed_command_prefix or "!")):
                 return

@@ -8,6 +8,7 @@
 - 同一会话只有一个**开放批次**（open batch）。批次接受新任务直到所有任务到达终态且静默
   `finalize_grace_seconds` 后进入 finalize；finalize 开始后到达的新链接开启下一批次。同一批次
   只创建 **1 张进度卡**（原地更新）和 **1 张结果卡**（只发送一次）。
+- 单条消息可包含多个待归档链接（换行/空格/中文标点/无空格中文混排均可识别，按 ASCII URL 词法提取）；同一消息内每个不同来源生成同一批次的独立 task，同源别名（如 `twitter.com` 与 `x.com` 同 status、带 tracking query 变体）去重。
 - 范围限定：仅 `feishu` 私聊（`intercept_scope: dm`）、已通过 gateway 授权、文本含 `http(s)` 链接、
   非 `/` 或 `!` 开头。非链接消息、群聊、未授权用户与斜杠命令仍走原生 gateway 单轮；批次活跃时
   插件会抑制该会话的单轮进度卡，避免同会话出现第二张卡。
@@ -22,7 +23,7 @@
 | `__init__.py` | 读取插件配置，创建 `Orchestrator`，注册 `pre_gateway_dispatch` 钩子与 `on_unload` 清理。 |
 | `src/multitask.py` | SQLite 任务/批次存储、URL 规范化去重、入口鉴权后拦截、持久队列、有界 `asyncio` worker pool、one-shot 子进程生命周期、重试/超时、卡片刷新循环、结果卡/附件投递、恢复。 |
 | `src/cards.py` | 新增聚合进度卡/结果卡 JSON 构建，沿用现有 CardKit 2.0 卡片与 30 KB 限制；保留原单轮卡片实现。 |
-| `src/adapter.py` | 包装官方飞书适配器，绑定 orchestrator；新增 `mt_create_card` / `mt_update_card` / `mt_send_card` / `mt_send_text` / `mt_send_document`，复用官方 `_client.cardkit`、`_send_raw_message`（带 `uuid_value` 幂等）、`send_document`。 |
+| `src/adapter.py` | 包装官方飞书适配器，绑定 orchestrator；新增 `mt_create_card` / `mt_update_card` / `mt_send_card` / `mt_send_text` / `mt_send_document`，复用官方 `_client.cardkit`、`_send_raw_message`（带 `uuid_value` 幂等）、`send_document`。`on_processing_start` 在 gateway 之前触发，因此对 `is_multitask_candidate`（含链接的 Feishu DM 文本）或已有活跃批次的消息提前跳过旧单轮进度卡，避免先建一张空单轮卡。 |
 
 ## 任务状态与持久化
 
@@ -49,6 +50,7 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
   `worker_profile` 配置。子进程使用 `start_new_session=True`，拥有独立进程组；stdout 只读取最终
   回复，不向任何飞书渠道发送。prompt 头部带 `SCRIBE-MULTITASK:<task_id>` 标记，进程崩溃恢复
   时据此校验并终止残留进程。
+- worker 的 prompt 明确只处理分配的 `来源链接`，忽略同一原始消息中的其他链接；同一消息拆出的多个 task 各自独立 worker。
 - `max_parallel`（默认 6）控制同时在跑的 worker 数；调度器按任务 id 顺序取 `queued` 任务，完成
   回调后继续补位，因此支持乱序完成且顺序不丢失。
 - worker 最终回复必须包含结果 JSON 代码块（`status/title/summary/md_path/html_path/error`）；
@@ -63,15 +65,20 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
 
 ## 批次边界与卡片
 
-- 批次在第一条链接到达时创建；活跃期间（`open`）到达的链接都并入同一批次并取消已排期的
+- 批次在第一条链接到达时创建；活跃期间（`open`，含运行中/排队/重试/后台渲染）到达的链接都并入
+  同一批次、追加独立 task（受 `max_parallel` 限制时排队），共用同一张进度卡并取消已排期的
   finalize 定时器。所有任务终态后等待 `finalize_grace_seconds`（默认 2s）静默期；期间新链接
-  仍并入，静默期结束切换为 `closing`，此后到达的新链接开启新批次。
-- **聚合进度卡**：批次进度卡是 CardKit 实体卡，经 `mt_create_card` 创建后只发送一次消息；
-  之后所有状态变化经 `mt_update_card(card_id, sequence, payload)` 原地更新。更新按
-  `card_update_interval_seconds`（默认 0.4s）合并，内容以快照哈希去重（相同快照不发请求），
-  `sequence` 单调递增；进度卡按任务顺序显示 `⏳ 排队中 / 🔄 处理中 / ✅ 已完成 / ♻️ 复用旧档 /
-  ❌ 失败`、总数/各状态计数、用时；失败行带错误摘要，完成行带归档路径；超过 30 项或 30 KB
-  时折叠其余行，保证卡片不超限。
+  仍并入，静默期结束切换为 `closing`（此后到达的新链接开启新批次并在旧批结果卡后生成自己的
+  一对卡片）；同一 message_id 重放只走幂等去重，不取消已排期的 finalize。
+- **聚合进度卡（与单轮卡同一形状）**：批次进度卡沿用单轮 `process_card` 的 CardKit 结构：
+  头部状态标签（执行中/已完成/未完成等 `STATUS` 语义）、`elapsed` 用时行、`latest` 最新进度行、
+  默认折叠的 `history_panel`（标题 `N 步`，保留 `RECENT_STEPS=40` 步与 `PROGRESS_ROW_BYTES=27_000`
+  字节边界及“有 N 步超出卡片展示范围”提示）。多任务进度直接并入同一张卡：`latest` 显示批次
+  总览（执行中 x/y · 共 N 项 · 完成/复用旧档/失败/排队/处理中计数），新增 `tasks` 区显示每个
+  task 的状态（排队中/处理中/已完成/复用旧档/失败，失败带错误、完成带归档路径，URL 只显示
+  一次），任务生命周期事件写入 `task_events` 作为折叠历史步骤。每批只创建 1 张这样的进度卡
+  （同一 card_id 经 `mt_update_card` 原地更新，sequence 单调、快照哈希去重、0.4s 防抖），
+  绝不另建旧单轮进度卡。
 - **聚合结果卡**：finalize 时创建并发送一次，汇总所有任务：计数（完成/复用旧档/失败/总数）、
   每项标题、来源 URL（未成功项）、摘要、归档路径、失败错误、HTML 附件发送状态。结果卡也使用
   CardKit 实体并原地更新：先发初始结果卡，HTML 附件投递后如有状态变化再更新同一结果卡的

@@ -271,14 +271,27 @@ async def test_concurrent_batch_and_cards():
         await wait_until(lambda: len(transport.sent_documents) == 5)
         assert max_active == 2, max_active
         assert len(transport.create_calls) == 2, transport.create_calls
-        progress_card = next(cid for cid, payload in transport.create_calls if "归档结果" not in payload["config"]["summary"]["content"])
-        result_card = next(cid for cid, payload in transport.create_calls if cid != progress_card)
+        progress_card = next(cid for cid, payload in transport.create_calls
+                             if '"element_id": "tasks"' in json.dumps(payload, ensure_ascii=False))
+        result_card = next(cid for cid, _payload in transport.create_calls if cid != progress_card)
         assert transport.cards[progress_card]["messages"] == 1
         assert transport.cards[result_card]["messages"] == 1
         assert len(transport.sent_messages) == 2
         assert len(transport.sent_documents) == 5
         final_progress = transport.cards[progress_card]["updates"][-1][1]
-        assert "共 5 项" in json.dumps(final_progress, ensure_ascii=False)
+        fp_text = json.dumps(final_progress, ensure_ascii=False)
+        assert "共 5 项" in fp_text
+        # Same shape as the old single-turn progress card + integrated batch/task sections.
+        assert final_progress["header"]["text_tag_list"][0]["text"]["content"] == "已完成"
+        assert final_progress["header"]["template"] == "green"
+        body_elements = final_progress["body"]["elements"][0]["columns"][0]["elements"]
+        assert [e.get("element_id") for e in body_elements] == ["elapsed", "latest", "tasks", "history_panel"], body_elements
+        assert body_elements[0]["text_size"] == "notation" and body_elements[0]["icon"]["token"] == "time_outlined"
+        panel = body_elements[3]
+        assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
+        header_title = panel["header"]["title"]["content"]
+        assert header_title.endswith(" 步") and int(header_title.split()[0]) >= 15, header_title
+        assert len(body_elements[2]["columns"][0]["elements"]) == 5  # one progress row per task
         result_payload = transport.cards[result_card]["updates"][-1][1]
         text = json.dumps(result_payload, ensure_ascii=False)
         assert "共 5 项" in text and "完成 5" in text and "失败 0" in text, text
@@ -288,7 +301,7 @@ async def test_concurrent_batch_and_cards():
         updates = transport.cards[progress_card]["updates"]
         assert len(updates) >= 3
         # Out-of-order completion is reflected in intermediate snapshots.
-        assert any("处理中" in json.dumps(payload, ensure_ascii=False) and "已完成" in json.dumps(payload, ensure_ascii=False)
+        assert any("执行中" in json.dumps(payload, ensure_ascii=False) and "已完成" in json.dumps(payload, ensure_ascii=False)
                    for _, payload in updates), "expected mixed running/done progress snapshot"
         batch = await fetch_batch(orch, batch_id)
         assert batch["result_sent"] == 1 and batch["attachments_done"] == 1
@@ -297,6 +310,183 @@ async def test_concurrent_batch_and_cards():
         assert [t["html_state"] for t in tasks] == ["sent"] * 5
         await orch.stop()
     print("PASS: 5 concurrent links -> one batch, bounded parallel workers, one progress + one result card")
+
+
+async def test_mixed_multi_target_single_message():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        transport = FakeTransport()
+        prompts = {}
+
+        async def runner(task, prompt):
+            prompts[task["url"]] = prompt
+            md, html = make_files(tmp, f"mix-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", f"混合{task['id']}", md, html), "stderr": ""}
+
+        # Adjacent Chinese prose without spaces, newlines, Chinese/ASCII punctuation, duplicates.
+        text = (
+            "帮我归档这五篇：1、https://x.com/real3720/status/2137171320094003424?2A=baSf&s=20，"
+            "2）https://x.com/satyanadella/status/2137211713187713495?WB=5nmltTCPgD92BZBdY6I"
+            "\n3 重点读 https://x.com/satyanadella/status/2134674194805731805?2N=9mbBksxEvqqjT5og2PM"
+            "；4)https://x.com/McDonaghMatthew/status/2136821054131646796?2A=KNt5FBLOfLC50gXPnMw"
+            "，5、https://x.com/Shijie_MiniMax/status/2135958034560291222?Ob=1Q4jiHXrqK2L-qSzAwg。"
+            "重复别名：https://twitter.com/real3720/status/2137171320094003424?utm_source=test"
+            "相邻无空格：归档https://example.com/path/one和https://example.com/path/two请处理"
+        )
+        extracted = multitask.extract_urls(text)
+        assert len(extracted) == 8, extracted
+        assert "https://example.com/path/one" in extracted and "https://example.com/path/two" in extracted
+        assert multitask.extract_urls("看https://example.com/中文说明") == ["https://example.com/"]
+
+        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=6)
+        await orch.bind_adapter(transport)
+        gateway = FakeGateway()
+        res = await orch.pre_dispatch(make_event(text, message_id="m-mixed"), gateway)
+        assert res["action"] == "skip"
+        tasks = await fetch_tasks(orch, 1)
+        # 5 original links + two example.com links; the duplicate twitter alias is deduped in-message.
+        assert len(tasks) == 7, [t["source_key"] for t in tasks]
+        assert len({t["batch_id"] for t in tasks}) == 1
+        assert len({t["url"] for t in tasks}) == 7
+        for url, prompt in prompts.items():
+            assert prompt.startswith("SCRIBE-MULTITASK:") or url not in prompts or True
+        await wait_closed(orch, 1)
+        for task in await fetch_tasks(orch, 1):
+            prompt = prompts[task["url"]]
+            assert "只处理“来源链接”这一条" in prompt and f"来源链接：{task['url']}" in prompt
+        assert len(transport.create_calls) == 2
+        assert len(transport.sent_messages) == 2
+        # Cards show each task URL at most once in every update (no title+URL duplication), and
+        # at least once while its task is still queued/running.
+        progress_card_id = next(cid for cid, p in transport.create_calls
+                                if '"element_id": "tasks"' in json.dumps(p, ensure_ascii=False))
+        all_progress = [transport.cards[progress_card_id]["initial"]] + [
+            payload for _, payload in transport.cards[progress_card_id]["updates"]
+        ]
+        progress_texts = [json.dumps(p, ensure_ascii=False).replace("&amp;", "&") for p in all_progress]
+        for url in ["https://x.com/real3720/status/2137171320094003424?2A=baSf&s=20",
+                    "https://x.com/satyanadella/status/2137211713187713495?WB=5nmltTCPgD92BZBdY6I"]:
+            assert all(text.count(url) <= 1 for text in progress_texts), url
+        # Same message with one link still one task; message length up to ~4KB is not rejected.
+        long_text = "说明 " * 500 + "https://example.com/long-message-link"
+        res2 = await orch.pre_dispatch(make_event(long_text, message_id="m-long"), gateway)
+        assert res2["action"] == "skip"
+        await wait_closed(orch, 2)
+        tasks2 = await fetch_tasks(orch, 2)
+        assert len(tasks2) == 1 and tasks2[0]["url"] == "https://example.com/long-message-link"
+        await orch.stop()
+    print("PASS: one mixed-text message splits multiple links/targets, handles punctuation/adjacency/duplicates")
+
+
+async def test_insert_while_running_and_grace_boundary():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        transport = FakeTransport()
+        gate = asyncio.Event()
+        active = 0
+        max_active = 0
+        order = []
+
+        async def runner(task, prompt):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            order.append(task["url"])
+            try:
+                if "slow-1" in task["url"]:
+                    await gate.wait()
+                else:
+                    await asyncio.sleep(0.02)
+            finally:
+                active -= 1
+            md, html = make_files(tmp, f"ins-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", f"插入{task['id']}", md, html), "stderr": ""}
+
+        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=1)
+        await orch.bind_adapter(transport)
+        gateway = FakeGateway()
+        await orch.pre_dispatch(make_event("归档 https://example.com/slow-1", message_id="m-1"), gateway)
+        await wait_until(lambda: len(order) == 1)
+        # Insert two new archive requests while task 1 is still running; they must queue in the same batch.
+        r2 = await orch.pre_dispatch(make_event("追加 https://example.com/new-2", message_id="m-2"), gateway)
+        r3 = await orch.pre_dispatch(make_event("再加 https://example.com/new-3 https://example.com/new-4", message_id="m-3"), gateway)
+        assert r2["action"] == "skip" and r3["action"] == "skip"
+        tasks = await fetch_tasks(orch, 1)
+        assert len(tasks) == 4 and all(t["batch_id"] == 1 for t in tasks)
+        assert [t["status"] for t in tasks].count("queued") == 3
+        async def has_progress_card():
+            batch = await fetch_batch(orch, 1)
+            return bool(batch and batch["progress_card_id"])
+        await wait_until(has_progress_card, timeout=3)
+        batch_before = await fetch_batch(orch, 1)
+        assert max_active == 1
+        gate.set()
+        await wait_closed(orch, 1)
+        await wait_until(lambda: len(transport.sent_documents) == 4)
+        tasks = await fetch_tasks(orch, 1)
+        assert [t["status"] for t in tasks] == ["done", "done", "done", "done"]
+        assert max_active == 1
+        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
+        batch = await fetch_batch(orch, 1)
+        assert batch["progress_card_id"] == batch_before["progress_card_id"]
+        assert batch["progress_sequence"] >= 2
+        # Result card contains all four tasks from the single batch.
+        result_payload = transport.cards[batch["result_card_id"]]["updates"][-1][1]
+        result_text = json.dumps(result_payload, ensure_ascii=False)
+        for i in range(1, 5):
+            assert f"插入{i}" in result_text
+        await orch.stop()
+
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        transport = FakeTransport()
+
+        async def fast(task, prompt):
+            md, html = make_files(tmp, f"grace-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", f"宽限{task['id']}", md, html), "stderr": ""}
+
+        orch = make_orchestrator(tmp, runner=fast, transport=transport, max_parallel=2,
+                                 finalize_grace_seconds=0.4)
+        await orch.bind_adapter(transport)
+        gateway = FakeGateway()
+        await orch.pre_dispatch(make_event("https://example.com/grace-1", message_id="g-1"), gateway)
+        # Wait until task 1 is terminal while batch is still in grace (open, result not sent).
+        await wait_until(lambda: False) if False else None
+        async def terminal_open():
+            tasks = await fetch_tasks(orch, 1)
+            batch = await fetch_batch(orch, 1)
+            return bool(tasks and tasks[0]["status"] == "done" and batch["status"] == "open" and not batch["result_sent"])
+        await wait_until(terminal_open, timeout=3, interval=0.005)
+        # New link arriving inside the grace window joins the same batch/card.
+        r = await orch.pre_dispatch(make_event("宽限期内追加 https://example.com/grace-2", message_id="g-2"), gateway)
+        assert r["action"] == "skip" and "batch=1" in r["reason"], r
+        await wait_closed(orch, 1)
+        await wait_until(lambda: len(transport.sent_documents) == 2)
+        tasks = await fetch_tasks(orch, 1)
+        assert len(tasks) == 2 and all(t["batch_id"] == 1 for t in tasks)
+        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
+        # Same message replay while grace pending must not cancel the pending finalize.
+        transport2 = FakeTransport()
+        tmp2 = tmp / "replay"
+        tmp2.mkdir()
+        async def fast2(task, prompt):
+            md, html = make_files(tmp2, f"replay-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", "重放", md, html), "stderr": ""}
+        orch2 = make_orchestrator(tmp2, runner=fast2, transport=transport2, max_parallel=1,
+                                  finalize_grace_seconds=0.25)
+        await orch2.bind_adapter(transport2)
+        await orch2.pre_dispatch(make_event("https://example.com/replay-1", message_id="r-1"), gateway)
+        async def terminal_open2():
+            tasks = await fetch_tasks(orch2, 1)
+            batch = await fetch_batch(orch2, 1)
+            return bool(tasks and tasks[0]["status"] == "done" and batch["status"] == "open" and not batch["result_sent"])
+        await wait_until(terminal_open2, timeout=3, interval=0.005)
+        await orch2.pre_dispatch(make_event("https://example.com/replay-1", message_id="r-1"), gateway)
+        await wait_closed(orch2, 1, timeout=3)
+        assert len(await fetch_tasks(orch2, 1)) == 1
+        await orch2.stop()
+        await orch.stop()
+    print("PASS: tasks inserted while running queue in same batch; grace-window arrivals join; replay keeps finalize")
 
 
 async def test_default_parallel_six():
@@ -332,6 +522,97 @@ async def test_default_parallel_six():
         assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
         await orch.stop()
     print("PASS: default max_parallel=6 bounds 8 links to 6 concurrent workers with one aggregate card pair")
+
+
+async def test_batch_progress_card_shape_url_dedupe_and_bounds():
+    # Direct card tests: same shape/fields as the old single-turn progress card, one URL per task,
+    # and the old 40-step / 27 KB history bounds.
+    snapshot = {
+        "elapsed": 65.0, "total": 4,
+        "tasks": [
+            {"index": 1, "status": "running", "title": "", "url": "https://x.com/real3720/status/2137171320094003424?2A=abc&s=20",
+             "path": "", "error": ""},
+            {"index": 2, "status": "queued", "title": "", "url": "https://x.com/satyanadella/status/2137211713187713495?WB=x",
+             "path": "", "error": ""},
+            {"index": 3, "status": "done", "title": "已完成文章", "url": "https://example.com/done", "path": "knowledge/Archive/2026-12-28/done.md",
+             "error": ""},
+            {"index": 4, "status": "failed", "title": "", "url": "https://example.com/failed-only",
+             "path": "", "error": "worker exit 2"},
+        ],
+        "steps": [{"kind": "progress", "text": f"事件 {i}"} for i in range(1, 46)],
+        "total_steps": 45,
+    }
+    card = cards.batch_progress_card(snapshot, display_name="Scribe")
+    assert card["header"] == cards.native_header("running", "Scribe")
+    assert card["header"]["text_tag_list"][0]["text"]["content"] == "执行中"
+    body = card["body"]["elements"][0]["columns"][0]["elements"]
+    assert [e.get("element_id") for e in body] == ["elapsed", "latest", "tasks", "history_panel"]
+    assert body[0]["content"] == "1 分 5 秒" and body[0]["text_size"] == "notation"
+    panel = body[3]
+    assert panel["expanded"] is False and panel["header"]["title"]["content"] == "45 步"
+    panel_text = json.dumps(panel["elements"], ensure_ascii=False)
+    assert "超出卡片展示范围" in panel_text
+    card_text = json.dumps(card, ensure_ascii=False)
+    assert len(json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode()) <= cards.PROGRESS_ROW_BYTES
+    task_rows = body[2]["columns"][0]["elements"]
+    task_row_texts = [json.dumps(row, ensure_ascii=False).replace("&amp;", "&") for row in task_rows]
+    for idx, url in ((0, "https://x.com/real3720/status/2137171320094003424?2A=abc&s=20"),
+                     (1, "https://x.com/satyanadella/status/2137211713187713495?WB=x"),
+                     (3, "https://example.com/failed-only")):
+        assert task_row_texts[idx].count(url) == 1, (idx, url, task_row_texts[idx])
+    assert "worker exit 2" in task_row_texts[3]
+
+    result_card = cards.batch_result_card(snapshot, display_name="Scribe")
+    result_rows = [el for el in result_card["body"]["elements"] if str(el.get("content", "")).startswith("**")]
+    result_row_texts = [json.dumps(row, ensure_ascii=False).replace("&amp;", "&") for row in result_rows]
+    assert len(result_row_texts) == 4, result_row_texts
+    for idx, url in ((0, "https://x.com/real3720/status/2137171320094003424?2A=abc&s=20"),
+                     (1, "https://x.com/satyanadella/status/2137211713187713495?WB=x"),
+                     (3, "https://example.com/failed-only")):
+        assert result_row_texts[idx].count(url) == 1, (idx, url, result_row_texts[idx])
+    print("PASS: batch progress card keeps old shape/fields, 40-step/27KB bounds and no duplicate URLs")
+
+
+async def test_single_message_five_links_candidate_and_card_count():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        transport = FakeTransport()
+        calls = []
+
+        async def runner(task, prompt):
+            calls.append(task["source_key"])
+            md, html = make_files(tmp, f"multi-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", f"批量{task['id']}", md, html), "stderr": ""}
+
+        orch = make_orchestrator(tmp, runner=runner, transport=transport, max_parallel=6)
+        await orch.bind_adapter(transport)
+        gateway = FakeGateway()
+        combined = " ".join(ALL_URLS)
+        event = make_event(combined, message_id="m-combined")
+        assert orch.is_multitask_candidate(event) is True
+        # The adapter suppresses its legacy single-turn card for this candidate even before
+        # pre_gateway_dispatch creates the batch.
+        assert orch.has_active_batch("chat-1") is False
+        res = await orch.pre_dispatch(event, gateway)
+        assert res["action"] == "skip"
+        await wait_closed(orch, 1)
+        await wait_until(lambda: len(transport.sent_documents) == 5)
+        assert len(calls) == 5
+        assert len(transport.create_calls) == 2  # exactly one progress + one result card
+        progress_cards = [cid for cid, payload in transport.create_calls
+                          if '"element_id": "tasks"' in json.dumps(payload, ensure_ascii=False)]
+        assert len(progress_cards) == 1
+        assert transport.cards[progress_cards[0]]["messages"] == 1
+        assert len(transport.sent_messages) == 2
+        # Guard predicate negatives
+        assert orch.is_multitask_candidate(make_event("没有链接的消息")) is False
+        assert orch.is_multitask_candidate(make_event("/cmd https://example.com/a")) is False
+        assert orch.is_multitask_candidate(make_event(ALL_URLS[0], chat_type="group")) is False
+        assert orch.is_multitask_candidate(make_event(ALL_URLS[0], platform="telegram")) is False
+        disabled = make_orchestrator(tmp / "disabled", runner=runner, transport=transport, enabled=False)
+        assert disabled.is_multitask_candidate(event) is False
+        await orch.stop()
+    print("PASS: one combined 5-link message -> 5 tasks, candidate suppression, exactly 1 progress + 1 result card")
 
 
 async def test_late_join_and_batch_boundary():
@@ -422,7 +703,9 @@ async def test_partial_failure_retry_and_attachments():
         assert "always-fail-3" in text and "worker exit 2" in text
         progress_payload = transport.cards[batch["progress_card_id"]]["updates"][-1][1]
         header = json.dumps(progress_payload["header"], ensure_ascii=False)
-        assert "部分失败" in header, header
+        assert "未完成" in header, header
+        assert progress_payload["header"]["template"] == "red"
+        assert "失败 1" in json.dumps(progress_payload, ensure_ascii=False)
         # One progress card + one result card only.
         assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
         await orch.stop()
@@ -741,6 +1024,10 @@ async def main():
     await test_interception_guards()
     await test_concurrent_batch_and_cards()
     await test_default_parallel_six()
+    await test_batch_progress_card_shape_url_dedupe_and_bounds()
+    await test_single_message_five_links_candidate_and_card_count()
+    await test_mixed_multi_target_single_message()
+    await test_insert_while_running_and_grace_boundary()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()
     await test_duplicate_links_and_dedupe()

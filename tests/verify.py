@@ -251,6 +251,15 @@ async def exercise():
     print("PASS: aggregate card transport create/update/send reuses the official adapter")
 
     transport.clear()
+    adapter.set_message_handler(quick_reply)
+    await adapter._process_message_in_task(
+        MessageEvent(text="归档 https://x.com/a/status/1 和 https://x.com/b/status/2",
+                     source=source, message_id="early-link-1"), "smoke-session")
+    assert not [item for item in transport if item[0] in {"create_entity", "replace_entity"}], transport
+    assert not [item for item in transport if item[0] == "send_message" and item[1] == "interactive"], transport
+    print("PASS: link message never creates the legacy single-turn card before pre_gateway_dispatch")
+
+    transport.clear()
     reject_cardkit = True
     await adapter._process_message_in_task(
         MessageEvent(text="再归档一篇", source=source, message_id="incoming-2"), "smoke-session")

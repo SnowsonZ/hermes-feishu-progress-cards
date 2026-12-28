@@ -244,9 +244,7 @@ BATCH_TASK_LABELS = {
     "reused": "♻️ 复用旧档",
     "failed": "❌ 失败",
 }
-BATCH_OPEN_LABELS = ("已完成", "green")
-BATCH_FAILED_LABEL = ("失败", "red")
-BATCH_PARTIAL_LABEL = ("部分失败", "yellow")
+BATCH_PROGRESS_FALLBACK = "暂无较早步骤"
 
 
 def _batch_header(display_name, label, template):
@@ -282,18 +280,6 @@ def _batch_counts(snapshot):
     return total, counts
 
 
-def _progress_label(counts):
-    finished = counts["done"] + counts["reused"] + counts["failed"]
-    active = counts["queued"] + counts["running"]
-    if active:
-        return f"处理中 {finished}/{finished + active}", "wathet"
-    if counts["failed"] and not (counts["done"] + counts["reused"]):
-        return f"失败 {counts['failed']}", "red"
-    if counts["failed"]:
-        return f"部分失败 {finished - counts['failed']}/{finished}", "yellow"
-    return f"已完成 {finished}", "green"
-
-
 def _result_label(counts):
     total = sum(counts.values())
     if counts["failed"] and not (counts["done"] + counts["reused"]):
@@ -301,6 +287,14 @@ def _result_label(counts):
     if counts["failed"]:
         return f"部分失败 {counts['done'] + counts['reused']}/{total}", "yellow"
     return f"已完成 {total} 项", "green"
+
+
+def _batch_status(counts):
+    if counts["queued"] or counts["running"]:
+        return "running"
+    if counts["failed"]:
+        return "failed"
+    return "done"
 
 
 def _task_heading(task, limit=72):
@@ -313,54 +307,144 @@ def _task_url_line(task, limit=96):
     return line_text(str(url), limit) if url else ""
 
 
-def _overview_line(snapshot, counts):
-    elapsed = _duration_text(snapshot.get("elapsed", 0))
+def _overview_line(snapshot, counts, *, include_elapsed=True):
     parts = [f"共 {snapshot.get('total', len(snapshot.get('tasks', [])))} 项",
              f"完成 {counts['done']}", f"复用旧档 {counts['reused']}",
-             f"失败 {counts['failed']}", f"排队 {counts['queued']}", f"处理中 {counts['running']}",
-             f"用时 {elapsed}"]
+             f"失败 {counts['failed']}", f"排队 {counts['queued']}", f"处理中 {counts['running']}"]
+    if include_elapsed:
+        parts.append(f"用时 {_duration_text(snapshot.get('elapsed', 0))}")
     return " · ".join(parts)
+
+
+def _progress_latest_line(snapshot, counts, total):
+    finished = counts["done"] + counts["reused"] + counts["failed"]
+    active = counts["queued"] + counts["running"]
+    if active:
+        head = f"**执行中 {finished}/{total}**"
+    elif counts["failed"]:
+        head = f"**未完成 {finished}/{total}**"
+    else:
+        head = f"**已完成 {total} 项**"
+    return f"{head} · {_overview_line(snapshot, counts, include_elapsed=False)}"
 
 
 def _progress_row(task):
     index = task.get("index", 0)
-    label = BATCH_TASK_LABELS.get(task.get("status", "queued"), task.get("status", ""))
-    heading = safe_markdown(_task_heading(task, 64))
+    status = task.get("status", "queued")
+    label = BATCH_TASK_LABELS.get(status, status)
+    title = str(task.get("title") or "").strip()
+    url = str(task.get("url") or "").strip()
+    heading = safe_markdown(line_text(title or url or "（无标题）", 72))
     content = f"**{index}. {label}**  {heading}"
-    if task.get("status") == "failed" and task.get("error"):
+    if status == "failed" and task.get("error"):
         content += f"\n错误：{safe_markdown(line_text(str(task['error']), 80))}"
-    elif task.get("status") in {"done", "reused"} and task.get("path"):
+    elif status in {"done", "reused"} and task.get("path"):
         content += f"\n归档：`{line_text(str(task['path']), 90)}`"
-    elif task.get("status") == "running":
-        content += f"\n{line_text(str(task.get('url') or ''), 84)}"
     return markdown(None, content)
 
 
+def _history_header(total):
+    return {
+        "title": plain(f"{total} 步"),
+        "padding": "6px 8px 6px 8px",
+        "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined", "color": "grey", "size": "14px 14px"},
+        "icon_position": "right",
+        "icon_expanded_angle": 180,
+    }
+
+
+def _batch_progress_document(snapshot, *, display_name, status, elements):
+    return _card(status, display_name, STATUS[status][0], [elements], padding="0px", vertical_spacing="0px")
+
+
+def _batch_progress_size(document):
+    return len(json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
+    """Progress card with the same CardKit shape as the single-turn card.
+
+    Header status tag, elapsed row, latest row and collapsed history panel keep the existing
+    ``process_card`` semantics/ids; the batch overview and per-task rows are integrated into the
+    same card, and history keeps the old 40-step / 27 KB bounds.
+    """
     total, counts = _batch_counts(snapshot)
-    label, template = _progress_label(counts)
-    elements = [markdown(None, _overview_line(snapshot, counts))]
+    status = _batch_status(counts)
+    elapsed = markdown("elapsed", _duration_text(snapshot.get("elapsed", 0)), icon="time_outlined")
+    elapsed["text_size"] = "notation"
+    latest = column_set(
+        [markdown(None, _progress_latest_line(snapshot, counts, total), icon="chat_outlined")],
+        element_id="latest", padding="0px",
+    )
     tasks = snapshot.get("tasks", [])
-    shown = tasks[:30]
-    for task in shown:
-        elements.append(_progress_row(task))
-    if len(tasks) > len(shown):
-        elements.append(markdown(None, f"…另有 {len(tasks) - len(shown)} 项，完成后汇总在结果卡片。"))
-    elements.append(markdown(None, "全部任务结束后统一发送一张结果卡片与 HTML 附件。"))
-    # Keep under CardKit's 30 KB limit even for very large batches.
-    while len(json.dumps(_batch_card(display_name, label, template, elements), ensure_ascii=False).encode("utf-8")) > PROGRESS_ROW_BYTES and len(elements) > 2:
-        elements.pop(-2)
-    return _batch_card(display_name, label, template, elements)
+    shown_tasks = tasks[:30]
+    task_rows = [_progress_row(task) for task in shown_tasks]
+    if len(tasks) > len(shown_tasks):
+        task_rows.append(markdown(None, f"…另有 {len(tasks) - len(shown_tasks)} 项，完成后汇总在结果卡片。"))
+    if not task_rows:
+        task_rows = [markdown(None, "暂无任务")]
+    task_section = column_set(task_rows, element_id="tasks", spacing="2px")
+
+    raw_steps = snapshot.get("steps", []) or []
+    steps = [Step(kind=str(item.get("kind") or "progress"), text=str(item.get("text") or ""),
+                  status=str(item.get("status") or ""), icon=str(item.get("icon") or ""))
+             for item in raw_steps][-RECENT_STEPS:]
+    total_steps = int(snapshot.get("total_steps", len(raw_steps)) or 0)
+    if total_steps < len(steps):
+        total_steps = len(steps)
+
+    def build(history_rows, panel_total, expanded=False):
+        panel = {
+            "tag": "collapsible_panel", "element_id": "history_panel", "expanded": expanded,
+            "border": {"color": "grey", "corner_radius": "8px"}, "padding": "4px 8px 8px 8px",
+            "header": _history_header(panel_total),
+            "elements": history_rows or [markdown(None, BATCH_PROGRESS_FALLBACK)],
+        }
+        details = column_set([elapsed, latest, task_section, panel], padding="12px 16px 12px 16px")
+        return _batch_progress_document(snapshot, display_name=display_name, status=status, elements=details)
+
+    # History panel: keep the newest rows that fit the old 27 KB budget and report omitted steps.
+    kept_rev = []
+    for step in reversed(steps):
+        row = step.render()
+        candidate_rev = kept_rev + [row]
+        candidate = list(reversed(candidate_rev))
+        omitted = total_steps - len(candidate_rev)
+        if omitted:
+            candidate.insert(0, markdown(None, f"有 {omitted} 步超出卡片展示范围"))
+        if _batch_progress_size(build(candidate, total_steps)) <= PROGRESS_ROW_BYTES:
+            kept_rev = candidate_rev
+        else:
+            break
+    history_rows = list(reversed(kept_rev))
+    omitted = total_steps - len(kept_rev)
+    if omitted:
+        history_rows.insert(0, markdown(None, f"有 {omitted} 步超出卡片展示范围"))
+    document = build(history_rows, total_steps)
+    # Extremely long task lists: compact rows until they fit CardKit's 30 KB limit.
+    if _batch_progress_size(document) > PROGRESS_ROW_BYTES:
+        compact_rows = []
+        for task in shown_tasks:
+            index = task.get("index", 0)
+            label = BATCH_TASK_LABELS.get(task.get("status", "queued"), "")
+            heading = safe_markdown(line_text(_task_heading(task, 44), 44))
+            compact_rows.append(markdown(None, f"**{index}. {label}** {heading}"))
+        if len(tasks) > len(shown_tasks):
+            compact_rows.append(markdown(None, f"…另有 {len(tasks) - len(shown_tasks)} 项，完成后汇总在结果卡片。"))
+        task_section = column_set(compact_rows or [markdown(None, "暂无任务")], element_id="tasks", spacing="2px")
+        document = build(history_rows, total_steps)
+    return document
 
 
 def _result_row(task, summary_limit, path_limit):
     index = task.get("index", 0)
     status = task.get("status", "queued")
     label = BATCH_TASK_LABELS.get(status, status)
-    heading = safe_markdown(_task_heading(task, 72))
-    lines = [f"**{index}. {label}**  {heading}"]
+    title = str(task.get("title") or "").strip()
     url = _task_url_line(task, 96)
-    if url and status in {"queued", "running", "failed"}:
+    heading = safe_markdown(line_text(title or url or "（无标题）", 72))
+    lines = [f"**{index}. {label}**  {heading}"]
+    if url and title and status in {"queued", "running", "failed"} and url not in heading:
         lines.append(f"来源：{url}")
     if status in {"done", "reused"}:
         if task.get("summary") and summary_limit > 0:

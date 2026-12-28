@@ -24,11 +24,11 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .cards import line_text, batch_progress_card, batch_result_card
+from .cards import RECENT_STEPS, line_text, batch_progress_card, batch_result_card
 
 logger = logging.getLogger(__name__)
 
-URL_RE = re.compile(r"https?://[^\s<>\"'，。；：！？）】」』]+")
+URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
 TRAILING_PUNCT = ".,;:!?)]}>，。；：！？）】」』\"'"
 X_STATUS_RE = re.compile(
     r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([^/]+)/status/(\d+)", re.IGNORECASE
@@ -109,7 +109,8 @@ def build_worker_prompt(task: dict[str, Any]) -> str:
         f"[独立归档任务 #{task['id']}]\n"
         "你正在以 scribe 身份在独立会话中处理一条任务；不要等待或引用其他任务。\n"
         f"来源链接：{task.get('url') or ''}\n"
-        f"用户原始消息：\n{task.get('text') or ''}\n\n"
+        "用户原始消息（可能包含多个链接；本任务只处理“来源链接”这一条，消息中的其他链接一律忽略）：\n"
+        f"{task.get('text') or ''}\n\n"
         "要求：\n"
         "1. 只处理上面这一条来源；按当前 profile 的主规则与适用 skill（article-archival 等）完成归档/阅读请求。\n"
         "2. 若该来源已有正式归档，复用旧档，不重复创建笔记；若没有，则写入 Markdown 并生成/确认单文件离线 HTML 阅读附件。\n"
@@ -345,6 +346,17 @@ class Orchestrator:
                 CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_message_source
                     ON tasks(chat_id, message_id, source_key);
                 CREATE INDEX IF NOT EXISTS idx_tasks_batch_status ON tasks(batch_id, status);
+                CREATE TABLE IF NOT EXISTS task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id INTEGER NOT NULL,
+                    task_id INTEGER,
+                    kind TEXT NOT NULL DEFAULT 'progress',
+                    status TEXT NOT NULL DEFAULT '',
+                    icon TEXT NOT NULL DEFAULT '',
+                    text TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_task_events_batch ON task_events(batch_id, id);
                 """
             )
             conn.commit()
@@ -386,12 +398,14 @@ class Orchestrator:
                         "finished_at=?, updated_at=? WHERE id=?",
                         ("多次进程中断，任务已停止", now, now, row["id"]),
                     )
+                    self._add_event(conn, row["batch_id"], row["id"], f"任务 #{row['id']} 未完成：多次进程中断", status="failed")
                 else:
                     conn.execute(
                         "UPDATE tasks SET status='queued', attempts=MAX(0, attempts-1), recoveries=?, "
                         "worker_pid=NULL, next_attempt_at=0, error=NULL, updated_at=? WHERE id=?",
                         (recoveries, now, row["id"]),
                     )
+                    self._add_event(conn, row["batch_id"], row["id"], f"任务 #{row['id']} 进程恢复，重新排队", status="queued")
             # A crash during upload may have happened before or after Feishu accepted it; retry once.
             conn.execute("UPDATE tasks SET html_state='pending', updated_at=? WHERE html_state='sending'", (now,))
             # closing batches with unsent result can finish; closed batches are already complete.
@@ -400,6 +414,19 @@ class Orchestrator:
             conn.commit()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         return open_batches
+
+    @staticmethod
+    def _event_source(url: str) -> str:
+        return line_text(str(url or "").strip(), 88)
+
+    @staticmethod
+    def _add_event(conn, batch_id: int, task_id: Optional[int], text: str, *,
+                   kind: str = "progress", status: str = "", icon: str = "") -> None:
+        conn.execute(
+            "INSERT INTO task_events(batch_id, task_id, kind, status, icon, text, created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (int(batch_id), task_id, kind, status, icon, line_text(str(text), 150), _now()),
+        )
 
     # ── runtime lifecycle ────────────────────────────────────────────────
     async def start(self) -> None:
@@ -501,24 +528,31 @@ class Orchestrator:
         except Exception:
             return False
 
+    def is_multitask_candidate(self, event: Any) -> bool:
+        """Pure predicate used both by pre_dispatch and by the adapter's early single-turn
+        card suppression (on_processing_start fires before pre_gateway_dispatch)."""
+        if not self.enabled or getattr(event, "internal", False):
+            return False
+        source = getattr(event, "source", None)
+        if source is None:
+            return False
+        if _platform_value(getattr(source, "platform", "")) != "feishu":
+            return False
+        chat_type = str(getattr(source, "chat_type", "") or "").lower()
+        if self.settings["intercept_scope"] == "dm" and chat_type != "dm":
+            return False
+        text = getattr(event, "text", "") or ""
+        stripped = text.lstrip()
+        if not stripped or stripped.startswith(("/", "!")):
+            return False
+        return bool(extract_urls(text))
+
     async def pre_dispatch(self, event: Any, gateway: Any) -> Optional[dict[str, Any]]:
         try:
-            if not self.enabled or getattr(event, "internal", False):
+            if not self.is_multitask_candidate(event):
                 return None
             source = getattr(event, "source", None)
-            if source is None:
-                return None
-            if _platform_value(getattr(source, "platform", "")) != "feishu":
-                return None
-            chat_type = str(getattr(source, "chat_type", "") or "").lower()
-            if self.settings["intercept_scope"] == "dm" and chat_type != "dm":
-                return None
             text = getattr(event, "text", "") or ""
-            stripped = text.lstrip()
-            if not stripped or stripped.startswith(("/", "!")):
-                return None
-            if not extract_urls(text):
-                return None
             authorize = getattr(gateway, "_is_user_authorized_for_source", None)
             if not callable(authorize) or not authorize(source):
                 return None
@@ -612,10 +646,12 @@ class Orchestrator:
                     "next_attempt_at, created_at, updated_at) VALUES(?,?,?,?,?,?,'queued',?,0,?,?)",
                     (batch_id, chat_id, message_id, source_key, url, text, dedupe_of, now, now),
                 )
-                created.append(int(cur.lastrowid))
+                new_id = int(cur.lastrowid)
+                created.append(new_id)
+                self._add_event(conn, batch_id, new_id, f"任务 #{new_id} 已排队", status="queued")
             conn.commit()
-        self._cancel_finalize(batch_id)
         if created:
+            self._cancel_finalize(batch_id)
             self._schedule_card("progress", batch_id)
             self._pump()
         return {"batch_id": batch_id, "task_ids": created, "existing_ids": duplicate_ids, "urls": unique_urls}
@@ -719,6 +755,8 @@ class Orchestrator:
                     "finished_at=NULL, worker_pid=NULL, updated_at=? WHERE id=?",
                     (now, now, row["id"]),
                 )
+                self._add_event(conn, row["batch_id"], row["id"],
+                                f"任务 #{row['id']} 开始处理", status="running")
                 data = dict(row)
                 data["attempts"] = int(row["attempts"]) + 1
                 data["status"] = "running"
@@ -741,6 +779,8 @@ class Orchestrator:
                         "UPDATE tasks SET status='failed', result_kind='failed', error=?, finished_at=?, updated_at=? WHERE id=?",
                         ("同源任务不存在", now, now, alias["id"]),
                     )
+                    self._add_event(conn, alias["batch_id"], alias["id"],
+                                    f"任务 #{alias['id']} 未完成：同源任务不存在", status="failed")
                     changed = True
                     continue
                 if canonical["status"] not in TASK_TERMINAL:
@@ -752,6 +792,9 @@ class Orchestrator:
                         (canonical["title"], canonical["summary"], canonical["md_path"], canonical["html_path"],
                          now, now, alias["id"]),
                     )
+                    self._add_event(conn, alias["batch_id"], alias["id"],
+                                    f"任务 #{alias['id']} 同源复用：{canonical['title'] or ('任务 #' + str(canonical['id']))}",
+                                    status="reused")
                 else:
                     conn.execute(
                         "UPDATE tasks SET status='failed', result_kind='failed', title=?, "
@@ -759,6 +802,9 @@ class Orchestrator:
                         (canonical["title"] or alias["title"],
                          f"同源任务失败：{canonical['error'] or '未知错误'}", now, now, alias["id"]),
                     )
+                    self._add_event(conn, alias["batch_id"], alias["id"],
+                                    f"任务 #{alias['id']} 未完成：{canonical['title'] or ('任务 #' + str(canonical['id']))}（同源任务失败）",
+                                    status="failed")
                 changed = True
                 self._schedule_card("progress", int(alias["batch_id"]))
             conn.commit()
@@ -872,24 +918,33 @@ class Orchestrator:
         now = _now()
         status = parsed["status"]
         with self._connect() as conn:
+            task_row = conn.execute("SELECT batch_id, url FROM tasks WHERE id=?", (tid,)).fetchone()
+            batch_id = int(task_row["batch_id"]) if task_row else 0
+            source = f"任务 #{tid}"
             if status == "failed":
+                error_text = parsed["error"] or "worker 报告失败"
                 conn.execute(
                     "UPDATE tasks SET status='failed', result_kind='failed', title=?, summary=?, error=?, "
                     "html_state='none', log_path=?, finished_at=?, updated_at=? WHERE id=?",
-                    (parsed["title"], parsed["summary"], parsed["error"] or "worker 报告失败",
+                    (parsed["title"], parsed["summary"], error_text,
                      log_path, now, now, tid),
                 )
+                self._add_event(conn, batch_id, tid,
+                                f"{source} 未完成：{parsed['title'] or source} — {error_text}", status="failed")
                 conn.commit()
                 return
             md_path = _clean_path(parsed["md_path"])
             html_path = _clean_path(parsed["html_path"])
             if not md_path or not Path(md_path).is_file():
+                error_text = f"归档结果缺少存在的 Markdown：{md_path or '空'}"
                 conn.execute(
                     "UPDATE tasks SET status='failed', result_kind='failed', title=?, summary=?, "
                     "error=?, html_state='none', log_path=?, finished_at=?, updated_at=? WHERE id=?",
-                    (parsed["title"], parsed["summary"], f"归档结果缺少存在的 Markdown：{md_path or '空'}",
+                    (parsed["title"], parsed["summary"], error_text,
                      log_path, now, now, tid),
                 )
+                self._add_event(conn, batch_id, tid,
+                                f"{source} 未完成：{parsed['title'] or source} — {error_text}", status="failed")
                 conn.commit()
                 return
             html_error = None
@@ -907,29 +962,37 @@ class Orchestrator:
                 (status, status, parsed["title"] or "（无标题）", parsed["summary"], md_path, html_path,
                  html_error, html_state, html_error, log_path, now, now, tid),
             )
+            action = "已完成" if status == "done" else "复用旧档"
+            self._add_event(conn, batch_id, tid,
+                            f"{source} {action}：{parsed['title'] or source}", status=status)
             conn.commit()
         self._resolve_duplicates_sync()
 
     async def _retry_or_fail(self, tid: int, error: str) -> None:
         now = _now()
         with self._connect() as conn:
-            row = conn.execute("SELECT batch_id, attempts FROM tasks WHERE id=?", (tid,)).fetchone()
+            row = conn.execute("SELECT batch_id, attempts, url FROM tasks WHERE id=?", (tid,)).fetchone()
             if row is None:
                 return
             attempts = int(row["attempts"] or 0)
             max_retries = int(self.settings["max_retries"])
+            source = f"任务 #{tid}"
             if attempts <= max_retries:
                 delay = float(self.settings["retry_backoff_seconds"]) * (2 ** max(0, attempts - 1))
                 conn.execute(
                     "UPDATE tasks SET status='queued', next_attempt_at=?, error=?, updated_at=? WHERE id=?",
                     (now + delay, error, now, tid),
                 )
+                self._add_event(conn, row["batch_id"], tid,
+                                f"{source} 将重试 — {line_text(str(error), 90)}", status="queued")
             else:
                 conn.execute(
                     "UPDATE tasks SET status='failed', result_kind='failed', error=?, html_state='none', "
                     "finished_at=?, updated_at=? WHERE id=?",
                     (error, now, now, tid),
                 )
+                self._add_event(conn, row["batch_id"], tid,
+                                f"{source} 未完成 — {line_text(str(error), 90)}", status="failed")
             conn.commit()
             batch_id = int(row["batch_id"])
         self._schedule_card("progress", batch_id)
@@ -956,6 +1019,17 @@ class Orchestrator:
             if batch is None:
                 return None
             tasks = conn.execute("SELECT * FROM tasks WHERE batch_id=? ORDER BY id", (batch_id,)).fetchall()
+            event_total = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM task_events WHERE batch_id=?", (batch_id,)
+            ).fetchone()["n"])
+            event_rows = conn.execute(
+                "SELECT kind, status, icon, text FROM task_events WHERE batch_id=? ORDER BY id DESC LIMIT ?",
+                (batch_id, RECENT_STEPS),
+            ).fetchall()
+        events = [
+            {"kind": row["kind"], "status": row["status"], "icon": row["icon"], "text": row["text"]}
+            for row in reversed(event_rows)
+        ]
         rows = []
         for index, task in enumerate(tasks, 1):
             rows.append({
@@ -993,6 +1067,8 @@ class Orchestrator:
             "elapsed": self._session_elapsed(batch, tasks),
             "total": len(rows),
             "tasks": rows,
+            "steps": events,
+            "total_steps": max(event_total, len(events)),
             "attachments": attachments,
         }
 
