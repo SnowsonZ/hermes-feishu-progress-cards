@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .cards import RECENT_STEPS, line_text, batch_progress_card, batch_result_card
+from .cards import RECENT_STEPS, TOOL_DISPLAY, line_text, batch_progress_card, batch_result_card
 
 logger = logging.getLogger(__name__)
 
@@ -353,12 +353,16 @@ class Orchestrator:
                     kind TEXT NOT NULL DEFAULT 'progress',
                     status TEXT NOT NULL DEFAULT '',
                     icon TEXT NOT NULL DEFAULT '',
+                    call_id TEXT NOT NULL DEFAULT '',
                     text TEXT NOT NULL,
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_task_events_batch ON task_events(batch_id, id);
                 """
             )
+            event_cols = {row[1] for row in conn.execute("PRAGMA table_info(task_events)")}
+            if "call_id" not in event_cols:
+                conn.execute("ALTER TABLE task_events ADD COLUMN call_id TEXT NOT NULL DEFAULT ''")
             conn.commit()
         self._db_ready = True
 
@@ -398,14 +402,12 @@ class Orchestrator:
                         "finished_at=?, updated_at=? WHERE id=?",
                         ("多次进程中断，任务已停止", now, now, row["id"]),
                     )
-                    self._add_event(conn, row["batch_id"], row["id"], f"任务 #{row['id']} 未完成：多次进程中断", status="failed")
                 else:
                     conn.execute(
                         "UPDATE tasks SET status='queued', attempts=MAX(0, attempts-1), recoveries=?, "
                         "worker_pid=NULL, next_attempt_at=0, error=NULL, updated_at=? WHERE id=?",
                         (recoveries, now, row["id"]),
                     )
-                    self._add_event(conn, row["batch_id"], row["id"], f"任务 #{row['id']} 进程恢复，重新排队", status="queued")
             # A crash during upload may have happened before or after Feishu accepted it; retry once.
             conn.execute("UPDATE tasks SET html_state='pending', updated_at=? WHERE html_state='sending'", (now,))
             # closing batches with unsent result can finish; closed batches are already complete.
@@ -416,17 +418,125 @@ class Orchestrator:
         return open_batches
 
     @staticmethod
-    def _event_source(url: str) -> str:
-        return line_text(str(url or "").strip(), 88)
+    def _fallback_tool_detail(tool: str, args: dict[str, Any]) -> str:
+        if not isinstance(args, dict):
+            return ""
+        if tool == "skill_view":
+            name = args.get("name")
+            file_path = args.get("file_path")
+            parts = [str(x) for x in (name, file_path) if isinstance(x, str) and x]
+            return " · ".join(parts)
+        if tool in {"read_file", "write_file", "patch"}:
+            value = args.get("path") or args.get("file_path")
+            return str(value) if isinstance(value, str) else ""
+        if tool == "web_search":
+            q = args.get("query")
+            return q if isinstance(q, str) else ""
+        if tool == "terminal":
+            cmd = args.get("command")
+            return line_text(cmd, 120) if isinstance(cmd, str) else ""
+        if tool == "browser_navigate":
+            url = args.get("url")
+            return str(url) if isinstance(url, str) else ""
+        if tool == "web_extract":
+            urls = args.get("urls")
+            if isinstance(urls, list) and urls:
+                return str(urls[0])
+        return ""
+
+    def _tool_detail(self, tool: str, args: dict[str, Any]) -> str:
+        try:
+            from .details import tool_detail
+            return tool_detail(tool, args)
+        except Exception:
+            return self._fallback_tool_detail(tool, args)
+
+    def _record_tool_event(self, task: dict[str, Any], phase: str, tool_name: str,
+                           args: dict[str, Any], call_id: str, failed: bool = False) -> None:
+        """Persist a real worker tool operation into task_events (history steps only)."""
+        batch_id = int(task["batch_id"])
+        task_id = int(task["id"])
+        tool = str(tool_name or "工具")
+        label, icon = TOOL_DISPLAY.get(tool, (line_text(tool, 60), ""))
+        detail = self._tool_detail(tool, args if isinstance(args, dict) else {})
+        text = line_text(f"{label} → {detail}" if detail else label, 180)
+        now = _now()
+        status = "running" if phase == "start" else ("failed" if failed else "done")
+        with self._connect() as conn:
+            existing = None
+            if phase == "end":
+                if call_id:
+                    existing = conn.execute(
+                        "SELECT id, text FROM task_events WHERE batch_id=? AND task_id=? AND call_id=? AND kind='tool' "
+                        "ORDER BY id DESC LIMIT 1", (batch_id, task_id, call_id),
+                    ).fetchone()
+                if existing is None:
+                    existing = conn.execute(
+                        "SELECT id, text FROM task_events WHERE batch_id=? AND task_id=? AND kind='tool' "
+                        "AND status='running' ORDER BY id DESC LIMIT 1", (batch_id, task_id),
+                    ).fetchone()
+            if phase == "start":
+                if call_id:
+                    prior = conn.execute(
+                        "SELECT id FROM task_events WHERE batch_id=? AND task_id=? AND call_id=? AND kind='tool' LIMIT 1",
+                        (batch_id, task_id, call_id),
+                    ).fetchone()
+                    if prior is not None:
+                        conn.commit(); return
+                conn.execute(
+                    "INSERT INTO task_events(batch_id, task_id, kind, status, icon, call_id, text, created_at) "
+                    "VALUES(?,?,'tool',?,?,?,?,?)",
+                    (batch_id, task_id, status, icon, call_id, text, now),
+                )
+            elif existing is not None:
+                # Keep the start target; if a result arrived without a start, record a useful target fallback.
+                conn.execute("UPDATE task_events SET status=? WHERE id=?", (status, existing["id"]))
+            else:
+                conn.execute(
+                    "INSERT INTO task_events(batch_id, task_id, kind, status, icon, call_id, text, created_at) "
+                    "VALUES(?,?,'tool',?,?,?,?,?)",
+                    (batch_id, task_id, status, icon, call_id, text, now),
+                )
+            conn.commit()
+        self._schedule_card("progress", batch_id)
+
+    def _apply_stream_event(self, task: dict[str, Any], event: dict[str, Any]) -> None:
+        typ = event.get("type")
+        if typ == "tool_use":
+            args = event.get("input") if isinstance(event.get("input"), dict) else {}
+            self._record_tool_event(task, "start", str(event.get("name") or "工具"), args,
+                                    str(event.get("tool_call_id") or ""), False)
+        elif typ == "tool_result":
+            self._record_tool_event(task, "end", str(event.get("name") or "工具"), {},
+                                    str(event.get("tool_call_id") or ""), bool(event.get("is_error")))
 
     @staticmethod
-    def _add_event(conn, batch_id: int, task_id: Optional[int], text: str, *,
-                   kind: str = "progress", status: str = "", icon: str = "") -> None:
-        conn.execute(
-            "INSERT INTO task_events(batch_id, task_id, kind, status, icon, text, created_at) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (int(batch_id), task_id, kind, status, icon, line_text(str(text), 150), _now()),
-        )
+    def _parse_stream_stdout(text: str) -> tuple[bool, str, list[dict[str, Any]]]:
+        events: list[dict[str, Any]] = []
+        texts: list[str] = []
+        final_text: Optional[str] = None
+        is_stream = False
+        for line in (text or "").splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("{"):
+                continue
+            try:
+                obj = json.loads(stripped)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            typ = obj.get("type")
+            if typ in {"system", "text", "tool_use", "tool_result", "result"}:
+                is_stream = True
+                events.append(obj)
+                if typ == "text":
+                    texts.append(str(obj.get("text") or ""))
+                elif typ == "result":
+                    final_text = str(obj.get("text") or "")
+        if is_stream:
+            return True, final_text if final_text is not None else "".join(texts), events
+        return False, text, []
 
     # ── runtime lifecycle ────────────────────────────────────────────────
     async def start(self) -> None:
@@ -648,7 +758,6 @@ class Orchestrator:
                 )
                 new_id = int(cur.lastrowid)
                 created.append(new_id)
-                self._add_event(conn, batch_id, new_id, f"任务 #{new_id} 已排队", status="queued")
             conn.commit()
         if created:
             self._cancel_finalize(batch_id)
@@ -673,7 +782,7 @@ class Orchestrator:
         args = [binary]
         if self.profile_name:
             args += ["-p", self.profile_name]
-        args += ["-z", prompt]
+        args += ["chat", "--format", "stream-json", "--oneshot", "-q", prompt]
         args += list(self.settings["worker_extra_args"])
         env = os.environ.copy()
         env.setdefault("PYTHONUNBUFFERED", "1")
@@ -697,17 +806,68 @@ class Orchestrator:
                 conn.commit()
         except Exception:
             logger.debug("failed to persist worker pid", exc_info=True)
+        task_dict = dict(task)
+        raw_lines: list[str] = []
+        plain_lines: list[str] = []
+        text_parts: list[str] = []
+        result_text: Optional[str] = None
+        stream_seen = False
+
+        async def _read_stdout() -> None:
+            nonlocal result_text, stream_seen
+            assert proc.stdout is not None
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                chunk = line.decode("utf-8", errors="replace")
+                raw_lines.append(chunk)
+                stripped = chunk.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("{"):
+                    try:
+                        obj = json.loads(stripped)
+                    except Exception:
+                        obj = None
+                    if isinstance(obj, dict) and obj.get("type") in {"system", "text", "tool_use", "tool_result", "result"}:
+                        stream_seen = True
+                        typ = obj.get("type")
+                        if typ in ("tool_use", "tool_result"):
+                            try:
+                                self._apply_stream_event(task_dict, obj)
+                            except Exception:
+                                logger.debug("failed to record worker tool event", exc_info=True)
+                        elif typ == "text":
+                            text_parts.append(str(obj.get("text") or ""))
+                        elif typ == "result":
+                            result_text = str(obj.get("text") or "")
+                        continue
+                plain_lines.append(chunk)
+
+        stderr_reader = asyncio.create_task(proc.stderr.read()) if proc.stderr is not None else None
         try:
-            stdout, stderr = await proc.communicate()
+            await _read_stdout()
+            await proc.wait()
+            stderr_bytes = await stderr_reader if stderr_reader is not None else b""
         except asyncio.CancelledError:
+            if stderr_reader is not None:
+                stderr_reader.cancel()
             await self._terminate_process(proc)
             raise
         finally:
             self._procs.pop(int(task["id"]), None)
+        if stream_seen:
+            final_text = result_text if result_text is not None else "".join(text_parts)
+            stdout_text = final_text
+        else:
+            stdout_text = "".join(plain_lines)
         return {
             "returncode": proc.returncode,
-            "stdout": stdout.decode("utf-8", errors="replace"),
-            "stderr": stderr.decode("utf-8", errors="replace"),
+            "stdout": stdout_text,
+            "stderr": (stderr_bytes or b"").decode("utf-8", errors="replace"),
+            "raw_stdout": "".join(raw_lines),
+            "stream_processed": stream_seen,
         }
 
     @staticmethod
@@ -755,8 +915,6 @@ class Orchestrator:
                     "finished_at=NULL, worker_pid=NULL, updated_at=? WHERE id=?",
                     (now, now, row["id"]),
                 )
-                self._add_event(conn, row["batch_id"], row["id"],
-                                f"任务 #{row['id']} 开始处理", status="running")
                 data = dict(row)
                 data["attempts"] = int(row["attempts"]) + 1
                 data["status"] = "running"
@@ -779,8 +937,6 @@ class Orchestrator:
                         "UPDATE tasks SET status='failed', result_kind='failed', error=?, finished_at=?, updated_at=? WHERE id=?",
                         ("同源任务不存在", now, now, alias["id"]),
                     )
-                    self._add_event(conn, alias["batch_id"], alias["id"],
-                                    f"任务 #{alias['id']} 未完成：同源任务不存在", status="failed")
                     changed = True
                     continue
                 if canonical["status"] not in TASK_TERMINAL:
@@ -792,9 +948,6 @@ class Orchestrator:
                         (canonical["title"], canonical["summary"], canonical["md_path"], canonical["html_path"],
                          now, now, alias["id"]),
                     )
-                    self._add_event(conn, alias["batch_id"], alias["id"],
-                                    f"任务 #{alias['id']} 同源复用：{canonical['title'] or ('任务 #' + str(canonical['id']))}",
-                                    status="reused")
                 else:
                     conn.execute(
                         "UPDATE tasks SET status='failed', result_kind='failed', title=?, "
@@ -802,9 +955,6 @@ class Orchestrator:
                         (canonical["title"] or alias["title"],
                          f"同源任务失败：{canonical['error'] or '未知错误'}", now, now, alias["id"]),
                     )
-                    self._add_event(conn, alias["batch_id"], alias["id"],
-                                    f"任务 #{alias['id']} 未完成：{canonical['title'] or ('任务 #' + str(canonical['id']))}（同源任务失败）",
-                                    status="failed")
                 changed = True
                 self._schedule_card("progress", int(alias["batch_id"]))
             conn.commit()
@@ -893,9 +1043,19 @@ class Orchestrator:
             prompt, result_awaitable = self._worker_prompt_and_run(task)  # type: ignore[arg-type]
             result = await asyncio.wait_for(result_awaitable, timeout=float(self.settings["worker_timeout_seconds"]))
             stdout = str(result.get("stdout") or "")
+            raw_stdout = str(result.get("raw_stdout", stdout))
             stderr = str(result.get("stderr") or "")
             code = int(result.get("returncode", result.get("exit_code", 0)) or 0)
-            log_path = self._write_log(task, f"prompt:\n{prompt}\n\nexit={code}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}\n")
+            if not result.get("stream_processed"):
+                is_stream, final_text, events = self._parse_stream_stdout(stdout)
+                if is_stream:
+                    for event in events:
+                        try:
+                            self._apply_stream_event(dict(task), event)
+                        except Exception:
+                            logger.debug("failed to record worker tool event", exc_info=True)
+                    stdout = final_text
+            log_path = self._write_log(task, f"prompt:\n{prompt}\n\nexit={code}\n\nstdout:\n{raw_stdout}\n\nstderr:\n{stderr}\n")
             if code != 0:
                 snippet = line_text(stderr.strip() or stdout.strip() or f"exit {code}", 180)
                 raise RuntimeError(f"worker exit {code}: {snippet}")
@@ -929,8 +1089,6 @@ class Orchestrator:
                     (parsed["title"], parsed["summary"], error_text,
                      log_path, now, now, tid),
                 )
-                self._add_event(conn, batch_id, tid,
-                                f"{source} 未完成：{parsed['title'] or source} — {error_text}", status="failed")
                 conn.commit()
                 return
             md_path = _clean_path(parsed["md_path"])
@@ -943,8 +1101,6 @@ class Orchestrator:
                     (parsed["title"], parsed["summary"], error_text,
                      log_path, now, now, tid),
                 )
-                self._add_event(conn, batch_id, tid,
-                                f"{source} 未完成：{parsed['title'] or source} — {error_text}", status="failed")
                 conn.commit()
                 return
             html_error = None
@@ -962,9 +1118,6 @@ class Orchestrator:
                 (status, status, parsed["title"] or "（无标题）", parsed["summary"], md_path, html_path,
                  html_error, html_state, html_error, log_path, now, now, tid),
             )
-            action = "已完成" if status == "done" else "复用旧档"
-            self._add_event(conn, batch_id, tid,
-                            f"{source} {action}：{parsed['title'] or source}", status=status)
             conn.commit()
         self._resolve_duplicates_sync()
 
@@ -983,16 +1136,12 @@ class Orchestrator:
                     "UPDATE tasks SET status='queued', next_attempt_at=?, error=?, updated_at=? WHERE id=?",
                     (now + delay, error, now, tid),
                 )
-                self._add_event(conn, row["batch_id"], tid,
-                                f"{source} 将重试 — {line_text(str(error), 90)}", status="queued")
             else:
                 conn.execute(
                     "UPDATE tasks SET status='failed', result_kind='failed', error=?, html_state='none', "
                     "finished_at=?, updated_at=? WHERE id=?",
                     (error, now, now, tid),
                 )
-                self._add_event(conn, row["batch_id"], tid,
-                                f"{source} 未完成 — {line_text(str(error), 90)}", status="failed")
             conn.commit()
             batch_id = int(row["batch_id"])
         self._schedule_card("progress", batch_id)
@@ -1020,10 +1169,11 @@ class Orchestrator:
                 return None
             tasks = conn.execute("SELECT * FROM tasks WHERE batch_id=? ORDER BY id", (batch_id,)).fetchall()
             event_total = int(conn.execute(
-                "SELECT COUNT(*) AS n FROM task_events WHERE batch_id=?", (batch_id,)
+                "SELECT COUNT(*) AS n FROM task_events WHERE batch_id=? AND kind='tool'", (batch_id,)
             ).fetchone()["n"])
             event_rows = conn.execute(
-                "SELECT kind, status, icon, text FROM task_events WHERE batch_id=? ORDER BY id DESC LIMIT ?",
+                "SELECT kind, status, icon, text FROM task_events WHERE batch_id=? AND kind='tool' "
+                "ORDER BY id DESC LIMIT ?",
                 (batch_id, RECENT_STEPS),
             ).fetchall()
         events = [

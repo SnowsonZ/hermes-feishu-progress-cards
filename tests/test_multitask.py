@@ -303,7 +303,10 @@ async def test_concurrent_batch_and_cards():
         panel = body_elements[1]
         assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
         header_title = panel["header"]["title"]["content"]
-        assert header_title.endswith(" 步") and int(header_title.split()[0]) >= 15, header_title
+        assert header_title.endswith(" 步"), header_title
+        # Injected legacy runners produce no tool events: no lifecycle events leak into history.
+        for lifecycle_text in ("已排队", "开始处理", "进程恢复", "将重试", "同源复用", "未完成："):
+            assert lifecycle_text not in fp_text, lifecycle_text
         result_payload = transport.cards[result_card]["updates"][-1][1]
         text = json.dumps(result_payload, ensure_ascii=False)
         assert "共 5 项" in text and "完成 5" in text and "失败 0" in text, text
@@ -311,10 +314,10 @@ async def test_concurrent_batch_and_cards():
             assert f"标题{i}" in text
         assert "已发送 5" in text
         updates = transport.cards[progress_card]["updates"]
-        assert len(updates) >= 3
-        # Out-of-order completion is reflected in intermediate snapshots.
-        assert any("执行中" in json.dumps(payload, ensure_ascii=False) and "已完成" in json.dumps(payload, ensure_ascii=False)
-                   for _, payload in updates), "expected mixed running/done progress snapshot"
+        assert len(updates) >= 2
+        counts_seen = [_progress_count_from_card(transport.cards[progress_card]["initial"])]
+        counts_seen += [_progress_count_from_card(payload) for _, payload in updates]
+        assert counts_seen[-1] == "5/5" and any(c != "5/5" for c in counts_seen), counts_seen
         batch = await fetch_batch(orch, batch_id)
         assert batch["result_sent"] == 1 and batch["attachments_done"] == 1
         tasks = await fetch_tasks(orch, batch_id)
@@ -633,6 +636,116 @@ async def test_progress_count_semantics_and_live_updates():
         assert len(transport.sent_messages) == 2
         await orch.stop()
     print("PASS: progress card minimal count semantics/icon/live updates; failed excluded from numerator")
+
+
+async def test_worker_stream_json_tool_steps():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        gate = tmp / "continue.flag"
+        out_dir = tmp / "out"
+        out_dir.mkdir()
+        script = tmp / "fake_stream_hermes.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "assert args[:3] == ['-p', 'scribe', 'chat'], args\n"
+            "assert args[args.index('--format') + 1] == 'stream-json' and '--oneshot' in args\n"
+            "prompt = args[args.index('-q') + 1]\n"
+            "root = Path(sys.argv[0]).parent\n"
+            "out = root / 'out'\n"
+            "md = out / 'note.md'; html = out / 'note.html'\n"
+            "md.write_text('# note', encoding='utf-8'); html.write_text('<html></html>', encoding='utf-8')\n"
+            "def emit(obj): print(json.dumps(obj, ensure_ascii=False), flush=True)\n"
+            "emit({'type': 'system', 'subtype': 'init', 'session_id': 's'})\n"
+            "emit({'type': 'tool_use', 'name': 'skill_view', 'input': {'name': 'article-archival'}, 'tool_call_id': 't1'})\n"
+            "emit({'type': 'tool_result', 'name': 'skill_view', 'tool_call_id': 't1', 'output': 'ok', 'is_error': False})\n"
+            "emit({'type': 'tool_use', 'name': 'read_file', 'input': {'path': '/tmp/article.md'}, 'tool_call_id': 't2'})\n"
+            "emit({'type': 'tool_result', 'name': 'read_file', 'tool_call_id': 't2', 'output': 'ok', 'is_error': False})\n"
+            "deadline = time.time() + 3\n"
+            "while not (root / 'continue.flag').exists() and time.time() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "emit({'type': 'tool_use', 'name': 'web_extract', 'input': {'urls': ['https://example.com/a?token=secret-value&q=hello']}, 'tool_call_id': 't3'})\n"
+            "emit({'type': 'tool_result', 'name': 'web_extract', 'tool_call_id': 't3', 'output': 'ok', 'is_error': False})\n"
+            "emit({'type': 'tool_use', 'name': 'write_file', 'input': {'path': str(out / '归档.md')}, 'tool_call_id': 't4'})\n"
+            "emit({'type': 'tool_result', 'name': 'write_file', 'tool_call_id': 't4', 'output': 'ok', 'is_error': False})\n"
+            "emit({'type': 'tool_use', 'name': 'terminal', 'input': {'command': 'printf head\\nprintf body\\nwc -l result.md'}, 'tool_call_id': 't5'})\n"
+            "emit({'type': 'tool_result', 'name': 'terminal', 'tool_call_id': 't5', 'output': 'ok', 'is_error': False})\n"
+            "emit({'type': 'tool_use', 'name': 'browser_navigate', 'input': {'url': 'https://example.com/page'}, 'tool_call_id': 't6'})\n"
+            "emit({'type': 'tool_result', 'name': 'browser_navigate', 'tool_call_id': 't6', 'output': 'ok', 'is_error': False})\n"
+            "emit({'type': 'tool_use', 'name': 'search_files', 'input': {'pattern': '*.md', 'path': str(out)}, 'tool_call_id': 't7'})\n"
+            "emit({'type': 'tool_result', 'name': 'search_files', 'tool_call_id': 't7', 'output': 'error: blocked', 'is_error': True})\n"
+            "payload = {'status': 'done', 'title': '工具步骤测试', 'summary': '摘要', 'md_path': str(md), 'html_path': str(html), 'error': ''}\n"
+            "final = 'done\\n```json\\n' + json.dumps(payload, ensure_ascii=False) + '\\n```'\n"
+            "emit({'type': 'text', 'text': final})\n"
+            "emit({'type': 'result', 'session_id': 's', 'exit_code': 0, 'text': final})\n",
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        transport = FakeTransport()
+        orch = make_orchestrator(tmp, transport=transport, max_parallel=1,
+                                 worker_bin=str(script), worker_profile="scribe", worker_timeout_seconds=5.0)
+        await orch.bind_adapter(transport)
+        await orch.pre_dispatch(make_event("归档 https://example.com/source-article", message_id="m-stream"), FakeGateway())
+
+        async def first_tool_step_visible():
+            for cid, card in transport.cards.items():
+                payloads = [card["initial"]] + [p for _, p in card["updates"]]
+                for payload in payloads:
+                    body = payload["body"]["elements"][0]["columns"][0]["elements"]
+                    if len(body) >= 2 and body[1].get("element_id") == "history_panel":
+                        txt = json.dumps(body[1], ensure_ascii=False)
+                        if "读取技能 → article-archival" in txt and "读取 → /tmp/article.md" in txt:
+                            return True
+            return False
+
+        await wait_until(first_tool_step_visible, timeout=4)
+        gate.write_text("go", encoding="utf-8")
+        await wait_closed(orch, 1)
+        await wait_until(lambda: len(transport.sent_documents) == 1)
+        assert len(transport.create_calls) == 2
+        progress_card = next(cid for cid, payload in transport.create_calls
+                             if '"element_id": "summary"' in json.dumps(payload, ensure_ascii=False))
+        final_payload = transport.cards[progress_card]["updates"][-1][1]
+        body = final_payload["body"]["elements"][0]["columns"][0]["elements"]
+        assert [e.get("element_id") for e in body] == ["summary", "history_panel"]
+        panel = body[1]
+        assert panel["header"]["title"]["content"] == "7 步", panel["header"]
+        rows = panel["elements"]
+        assert len(rows) == 7, rows
+        contents = [r.get("content", "") for r in rows]
+        icons = [r.get("icon", {}).get("token") for r in rows]
+        texts = json.dumps(panel, ensure_ascii=False)
+        assert "读取技能 → article-archival · 完成" in contents and "wiki-book_outlined" in icons
+        assert "读取 → /tmp/article.md · 完成" in contents and "doc_outlined" in icons
+        assert any("读取网页 → https://example.com/a?q=hello · 完成" in c for c in contents)
+        assert "secret-value" not in texts  # tool_detail strips non-public query params
+        assert "web-card_outlined" in icons
+        assert any("写入 → " in c and "归档.md · 完成" in c for c in contents)
+        assert "edit_outlined" in icons
+        assert any(c.startswith("运行终端 → printf head") and c.endswith("· 完成") for c in contents)
+        assert "codeblock_outlined" in icons
+        assert "打开网页 → https://example.com/page · 完成" in contents
+        assert "browser-mac_outlined" in icons
+        assert any("搜索文件 → " in c and ".md" in c and c.endswith("· 失败") for c in contents)
+        assert "doc-search_outlined" in icons
+        # Only actual tool operations: no queue/task lifecycle text in history.
+        lifecycle = ("任务 #", "已排队", "开始处理", "已完成：", "复用旧档", "将重试", "进程恢复", "同源复用", "未完成：")
+        for phrase in lifecycle:
+            assert phrase not in texts, phrase
+        assert "归档 https://example.com/source-article" not in texts
+        import sqlite3 as _sqlite
+        conn = _sqlite.connect(orch.db_path)
+        kinds = conn.execute("SELECT kind, COUNT(*) FROM task_events GROUP BY kind").fetchall()
+        conn.close()
+        assert kinds == [("tool", 7)], kinds
+        # Result card/title/attachment flow is unchanged.
+        result_payload = transport.cards[next(cid for cid, _ in transport.create_calls if cid != progress_card)]["updates"][-1][1]
+        result_text = json.dumps(result_payload, ensure_ascii=False)
+        assert "工具步骤测试" in result_text and "secret-value" not in result_text
+        await orch.stop()
+    print("PASS: progress history shows real worker tool operations from stream-json, no lifecycle steps, 40/27KB intact")
 
 
 async def test_default_parallel_six():
@@ -1087,9 +1200,10 @@ async def test_worker_timeout_and_subprocess():
             "import json, sys, time\n"
             "from pathlib import Path\n"
             "args = sys.argv[1:]\n"
-            "assert args[0] == '-p' and args[1] == 'scribe', args\n"
-            "i = args.index('-z')\n"
-            "prompt = args[i + 1]\n"
+            "assert args[:3] == ['-p', 'scribe', 'chat'], args\n"
+            "assert '--format' in args and args[args.index('--format') + 1] == 'stream-json', args\n"
+            "assert '--oneshot' in args and '-q' in args, args\n"
+            "prompt = args[args.index('-q') + 1]\n"
             "if 'SLOWTASK' in prompt:\n"
             "    time.sleep(2)\n"
             "root = Path(sys.argv[0]).parent / 'out'\n"
@@ -1098,7 +1212,11 @@ async def test_worker_timeout_and_subprocess():
             "md.write_text('# n', encoding='utf-8'); html.write_text('<html></html>', encoding='utf-8')\n"
             "payload = {'status': 'done', 'title': '子进程任务', 'summary': '摘要', "
             "'md_path': str(md), 'html_path': str(html), 'error': ''}\n"
-            "print('done\\n```json\\n' + json.dumps(payload, ensure_ascii=False) + '\\n```')\n",
+            "final = 'done\\n```json\\n' + json.dumps(payload, ensure_ascii=False) + '\\n```'\n"
+            "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'fake'}, ensure_ascii=False))\n"
+            "print(json.dumps({'type': 'tool_use', 'name': 'skill_view', 'input': {'name': 'article-archival'}, 'tool_call_id': 'c1'}, ensure_ascii=False))\n"
+            "print(json.dumps({'type': 'tool_result', 'name': 'skill_view', 'tool_call_id': 'c1', 'output': 'ok', 'is_error': False}, ensure_ascii=False))\n"
+            "print(json.dumps({'type': 'result', 'session_id': 'fake', 'exit_code': 0, 'text': final}, ensure_ascii=False))\n",
             encoding="utf-8",
         )
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
@@ -1182,6 +1300,7 @@ async def main():
     await test_mixed_multi_target_single_message()
     await test_card_uuid_survives_db_reset_without_feishu_collision()
     await test_progress_count_semantics_and_live_updates()
+    await test_worker_stream_json_tool_steps()
     await test_insert_while_running_and_grace_boundary()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()

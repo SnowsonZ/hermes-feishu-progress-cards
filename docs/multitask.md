@@ -51,6 +51,7 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
   回复，不向任何飞书渠道发送。prompt 头部带 `SCRIBE-MULTITASK:<task_id>` 标记，进程崩溃恢复
   时据此校验并终止残留进程。
 - worker 的 prompt 明确只处理分配的 `来源链接`，忽略同一原始消息中的其他链接；同一消息拆出的多个 task 各自独立 worker。
+- **真实步骤采集**：默认 worker 命令为 `hermes -p <profile> chat --format stream-json --oneshot -q <prompt>`，逐行读取 JSONL；`tool_use`/`tool_result` 事件实时写入 `task_events(kind='tool')`，包含工具名（skill/read/web_extract/write_file/patch/terminal/browser 等）、脱敏目标与状态（运行中/完成/失败）及对应 standard icon，驱动折叠历史实时更新。`task_events` 不再记录排队/开始/完成/复用/重试/失败/恢复等 task 生命周期事件（快照也只取 `kind='tool'`）。限制：worker 内部 `execute_code` 脚本或子代理如果没有向外发出独立工具事件，只显示该外层工具一步；不伪造步骤。
 - `max_parallel`（默认 6）控制同时在跑的 worker 数；调度器按任务 id 顺序取 `queued` 任务，完成
   回调后继续补位，因此支持乱序完成且顺序不丢失。
 - worker 最终回复必须包含结果 JSON 代码块（`status/title/summary/md_path/html_path/error`）；
@@ -76,8 +77,9 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
   字节边界及“有 N 步超出卡片展示范围”提示）。顶部 `summary` 行极简：先 `elapsed`（`time_outlined`
   图标 + 用时），后面紧接 `progress_count`（`multitask_outlined` 多任务图标 + `已完成任务数/总任务数`，
   分子=done+reused，失败不计入；状态标签仍按原逻辑表达执行中/已完成/未完成）。进度卡**不显示
-  逐 task 列表/不显示任务 URL**，仅保留顶部摘要和默认折叠的历史面板；任务生命周期事件写入
-  `task_events` 作为折叠历史步骤（标题/状态只在结果卡逐任务区展示）。每批只创建 1 张这样的进度卡
+  逐 task 列表/不显示任务 URL**，仅保留顶部摘要和默认折叠的历史面板；折叠历史只包含 worker
+  实际执行的工具操作步骤（技能/读取/搜索/网页/浏览器/写入/终端等，按发生时间汇总，图标+动作→目标+
+  状态，受 40 步/27KB 约束），不含排队或 task 状态生命周期文案；标题/状态只在结果卡逐任务区展示。每批只创建 1 张这样的进度卡
   （同一 card_id 经 `mt_update_card` 原地更新，sequence 单调、快照哈希去重、0.4s 防抖），
   绝不另建旧单轮进度卡。
 - **聚合结果卡**：finalize 时创建并发送一次，汇总所有任务：计数（完成/复用旧档/失败/总数）、
