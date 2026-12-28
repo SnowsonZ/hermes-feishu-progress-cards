@@ -28,9 +28,9 @@ config_schema:
     description: Message scope for multi-task interception (dm or all).
   max_parallel:
     type: int
-    default: 2
+    default: 6
     label: Parallel workers
-    description: Maximum number of isolated archive workers running at the same time.
+    description: Maximum number of isolated archive workers running at the same time (default 6).
   max_retries:
     type: int
     default: 1

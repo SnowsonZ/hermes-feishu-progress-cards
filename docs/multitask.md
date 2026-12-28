@@ -49,7 +49,7 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
   `worker_profile` 配置。子进程使用 `start_new_session=True`，拥有独立进程组；stdout 只读取最终
   回复，不向任何飞书渠道发送。prompt 头部带 `SCRIBE-MULTITASK:<task_id>` 标记，进程崩溃恢复
   时据此校验并终止残留进程。
-- `max_parallel`（默认 2）控制同时在跑的 worker 数；调度器按任务 id 顺序取 `queued` 任务，完成
+- `max_parallel`（默认 6）控制同时在跑的 worker 数；调度器按任务 id 顺序取 `queued` 任务，完成
   回调后继续补位，因此支持乱序完成且顺序不丢失。
 - worker 最终回复必须包含结果 JSON 代码块（`status/title/summary/md_path/html_path/error`）；
   解析器取末尾 JSON，校验状态和 `md_path` 真实存在；HTML 路径缺失或文件不存在会标记附件失败但
@@ -97,7 +97,7 @@ plugins:
         display_name: Scribe
         enabled: true
         intercept_scope: dm
-        max_parallel: 2
+        max_parallel: 6
         max_retries: 1
         worker_timeout_seconds: 600
         retry_backoff_seconds: 2

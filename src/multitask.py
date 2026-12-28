@@ -42,7 +42,7 @@ TASK_TERMINAL = ("done", "reused", "failed")
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
     "intercept_scope": "dm",
-    "max_parallel": 2,
+    "max_parallel": 6,
     "max_retries": 1,
     "worker_timeout_seconds": 600.0,
     "retry_backoff_seconds": 2.0,

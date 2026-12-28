@@ -137,7 +137,6 @@ def make_event(text, message_id="m-1", chat_id="chat-1", chat_type="dm", platfor
 
 def make_orchestrator(tmp: Path, *, runner=None, transport=None, **settings):
     defaults = {
-        "max_parallel": 2,
         "max_retries": 1,
         "worker_timeout_seconds": 5.0,
         "retry_backoff_seconds": 0.0,
@@ -298,6 +297,41 @@ async def test_concurrent_batch_and_cards():
         assert [t["html_state"] for t in tasks] == ["sent"] * 5
         await orch.stop()
     print("PASS: 5 concurrent links -> one batch, bounded parallel workers, one progress + one result card")
+
+
+async def test_default_parallel_six():
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        transport = FakeTransport()
+        active = 0
+        max_active = 0
+        started = []
+
+        async def runner(task, prompt):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            started.append(task["url"])
+            await asyncio.sleep(0.05)
+            active -= 1
+            md, html = make_files(tmp, f"p6-{task['id']}")
+            return {"returncode": 0, "stdout": success_output("done", f"并发{task['id']}", md, html), "stderr": ""}
+
+        orch = make_orchestrator(tmp, runner=runner, transport=transport)  # code default max_parallel=6
+        assert orch.settings["max_parallel"] == 6, orch.settings
+        await orch.bind_adapter(transport)
+        gateway = FakeGateway()
+        for i in range(8):
+            await orch.pre_dispatch(make_event(f"归档 https://example.com/p6-{i}", message_id=f"m6-{i}"), gateway)
+        await wait_closed(orch, 1, timeout=8)
+        await wait_until(lambda: len(transport.sent_documents) == 8)
+        assert max_active == 6, max_active
+        assert len(started) == 8 and len(set(started)) == 8
+        tasks = await fetch_tasks(orch, 1)
+        assert len(tasks) == 8 and all(t["status"] == "done" for t in tasks)
+        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
+        await orch.stop()
+    print("PASS: default max_parallel=6 bounds 8 links to 6 concurrent workers with one aggregate card pair")
 
 
 async def test_late_join_and_batch_boundary():
@@ -706,6 +740,7 @@ async def main():
     await test_helpers()
     await test_interception_guards()
     await test_concurrent_batch_and_cards()
+    await test_default_parallel_six()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()
     await test_duplicate_links_and_dedupe()
