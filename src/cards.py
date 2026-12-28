@@ -372,24 +372,16 @@ def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
 
     Header status tag, elapsed duration and collapsed history panel keep the existing
     ``process_card`` semantics/ids; the top line shows elapsed followed by the minimal
-    completed/total task count (check_outlined icon), the per-task rows stay in ``tasks``,
+    completed/total task count (multitask_outlined icon), there is no per-task list,
     and history keeps the old 40-step / 27 KB bounds.
     """
     total, counts = _batch_counts(snapshot)
     status = _batch_status(counts)
     elapsed = markdown("elapsed", _duration_text(snapshot.get("elapsed", 0)), icon="time_outlined")
     elapsed["text_size"] = "notation"
-    progress_count = markdown("progress_count", _progress_count_text(counts, total), icon="check_outlined")
+    progress_count = markdown("progress_count", _progress_count_text(counts, total), icon="multitask_outlined")
     progress_count["text_size"] = "notation"
     summary_row = _progress_summary_row(elapsed, progress_count)
-    tasks = snapshot.get("tasks", [])
-    shown_tasks = tasks[:30]
-    task_rows = [_progress_row(task) for task in shown_tasks]
-    if len(tasks) > len(shown_tasks):
-        task_rows.append(markdown(None, f"…另有 {len(tasks) - len(shown_tasks)} 项，完成后汇总在结果卡片。"))
-    if not task_rows:
-        task_rows = [markdown(None, "暂无任务")]
-    task_section = column_set(task_rows, element_id="tasks", spacing="2px")
 
     raw_steps = snapshot.get("steps", []) or []
     steps = [Step(kind=str(item.get("kind") or "progress"), text=str(item.get("text") or ""),
@@ -406,7 +398,7 @@ def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
             "header": _history_header(panel_total),
             "elements": history_rows or [markdown(None, BATCH_PROGRESS_FALLBACK)],
         }
-        details = column_set([summary_row, task_section, panel], padding="12px 16px 12px 16px")
+        details = column_set([summary_row, panel], padding="12px 16px 12px 16px")
         return _batch_progress_document(snapshot, display_name=display_name, status=status, elements=details)
 
     # History panel: keep the newest rows that fit the old 27 KB budget and report omitted steps.
@@ -426,20 +418,7 @@ def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
     omitted = total_steps - len(kept_rev)
     if omitted:
         history_rows.insert(0, markdown(None, f"有 {omitted} 步超出卡片展示范围"))
-    document = build(history_rows, total_steps)
-    # Extremely long task lists: compact rows until they fit CardKit's 30 KB limit.
-    if _batch_progress_size(document) > PROGRESS_ROW_BYTES:
-        compact_rows = []
-        for task in shown_tasks:
-            index = task.get("index", 0)
-            label = BATCH_TASK_LABELS.get(task.get("status", "queued"), "")
-            heading = safe_markdown(line_text(_task_heading(task, 44), 44))
-            compact_rows.append(markdown(None, f"**{index}. {label}** {heading}"))
-        if len(tasks) > len(shown_tasks):
-            compact_rows.append(markdown(None, f"…另有 {len(tasks) - len(shown_tasks)} 项，完成后汇总在结果卡片。"))
-        task_section = column_set(compact_rows or [markdown(None, "暂无任务")], element_id="tasks", spacing="2px")
-        document = build(history_rows, total_steps)
-    return document
+    return build(history_rows, total_steps)
 
 
 def _result_row(task, summary_limit, path_limit):

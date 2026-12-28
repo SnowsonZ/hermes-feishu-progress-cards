@@ -272,7 +272,7 @@ async def test_concurrent_batch_and_cards():
         assert max_active == 2, max_active
         assert len(transport.create_calls) == 2, transport.create_calls
         progress_card = next(cid for cid, payload in transport.create_calls
-                             if '"element_id": "tasks"' in json.dumps(payload, ensure_ascii=False))
+                             if '"element_id": "summary"' in json.dumps(payload, ensure_ascii=False))
         result_card = next(cid for cid, _payload in transport.create_calls if cid != progress_card)
         assert transport.cards[progress_card]["messages"] == 1
         assert transport.cards[result_card]["messages"] == 1
@@ -285,7 +285,10 @@ async def test_concurrent_batch_and_cards():
         assert final_progress["header"]["text_tag_list"][0]["text"]["content"] == "已完成"
         assert final_progress["header"]["template"] == "green"
         body_elements = final_progress["body"]["elements"][0]["columns"][0]["elements"]
-        assert [e.get("element_id") for e in body_elements] == ["summary", "tasks", "history_panel"], body_elements
+        assert [e.get("element_id") for e in body_elements] == ["summary", "history_panel"], body_elements
+        assert '"element_id": "tasks"' not in fp_text
+        for url in ALL_URLS:
+            assert url not in fp_text  # no per-task list / URL list on the progress card
         summary = body_elements[0]
         assert summary["tag"] == "column_set"
         cols = summary["columns"]
@@ -295,13 +298,12 @@ async def test_concurrent_batch_and_cards():
         assert elapsed["element_id"] == "elapsed" and elapsed["icon"]["token"] == "time_outlined"
         assert elapsed["text_size"] == "notation" and elapsed["content"].endswith("秒")
         assert count["element_id"] == "progress_count" and count["content"] == "5/5"
-        assert count["icon"] == {"tag": "standard_icon", "token": "check_outlined", "color": "grey"}
+        assert count["icon"] == {"tag": "standard_icon", "token": "multitask_outlined", "color": "grey"}
         assert count["text_size"] == "notation"
-        panel = body_elements[2]
+        panel = body_elements[1]
         assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
         header_title = panel["header"]["title"]["content"]
         assert header_title.endswith(" 步") and int(header_title.split()[0]) >= 15, header_title
-        assert len(body_elements[1]["columns"][0]["elements"]) == 5  # one progress row per task
         result_payload = transport.cards[result_card]["updates"][-1][1]
         text = json.dumps(result_payload, ensure_ascii=False)
         assert "共 5 项" in text and "完成 5" in text and "失败 0" in text, text
@@ -369,14 +371,14 @@ async def test_mixed_multi_target_single_message():
         # Cards show each task URL at most once in every update (no title+URL duplication), and
         # at least once while its task is still queued/running.
         progress_card_id = next(cid for cid, p in transport.create_calls
-                                if '"element_id": "tasks"' in json.dumps(p, ensure_ascii=False))
+                                if '"element_id": "summary"' in json.dumps(p, ensure_ascii=False))
         all_progress = [transport.cards[progress_card_id]["initial"]] + [
             payload for _, payload in transport.cards[progress_card_id]["updates"]
         ]
         progress_texts = [json.dumps(p, ensure_ascii=False).replace("&amp;", "&") for p in all_progress]
         for url in ["https://x.com/real3720/status/2137171320094003424?2A=baSf&s=20",
                     "https://x.com/satyanadella/status/2137211713187713495?WB=5nmltTCPgD92BZBdY6I"]:
-            assert all(text.count(url) <= 1 for text in progress_texts), url
+            assert all(text.count(url) == 0 for text in progress_texts), url
         # Same message with one link still one task; message length up to ~4KB is not rejected.
         long_text = "说明 " * 500 + "https://example.com/long-message-link"
         res2 = await orch.pre_dispatch(make_event(long_text, message_id="m-long"), gateway)
@@ -556,13 +558,13 @@ async def test_card_uuid_survives_db_reset_without_feishu_collision():
 
 def _progress_count_from_card(payload):
     body = payload["body"]["elements"][0]["columns"][0]["elements"]
+    assert [e.get("element_id") for e in body] == ["summary", "history_panel"], [e.get("element_id") for e in body]
     summary = body[0]
-    assert summary["element_id"] == "summary"
     elapsed = summary["columns"][0]["elements"][0]
     count = summary["columns"][1]["elements"][0]
     assert elapsed["element_id"] == "elapsed" and elapsed["icon"]["token"] == "time_outlined"
     assert count["element_id"] == "progress_count"
-    assert count["icon"] == {"tag": "standard_icon", "token": "check_outlined", "color": "grey"}
+    assert count["icon"] == {"tag": "standard_icon", "token": "multitask_outlined", "color": "grey"}
     return count["content"]
 
 
@@ -613,7 +615,7 @@ async def test_progress_count_semantics_and_live_updates():
         await wait_until(lambda: len(transport.sent_documents) == 2)
         assert len(transport.create_calls) == 2
         progress_card = next(cid for cid, p in transport.create_calls
-                             if '"element_id": "tasks"' in json.dumps(p, ensure_ascii=False))
+                             if '"element_id": "summary"' in json.dumps(p, ensure_ascii=False))
         assert transport.cards[progress_card]["messages"] == 1
         payloads = [transport.cards[progress_card]["initial"]] + [p for _, p in transport.cards[progress_card]["updates"]]
         counts = [_progress_count_from_card(p) for p in payloads]
@@ -622,8 +624,10 @@ async def test_progress_count_semantics_and_live_updates():
         # old long summary absent in every update; layout order remains summary/tasks/history_panel
         for payload in payloads:
             body = payload["body"]["elements"][0]["columns"][0]["elements"]
-            assert [e.get("element_id") for e in body] == ["summary", "tasks", "history_panel"]
-            assert "共 3 项" not in json.dumps(payload, ensure_ascii=False)
+            assert [e.get("element_id") for e in body] == ["summary", "history_panel"]
+            ptext = json.dumps(payload, ensure_ascii=False)
+            assert "共 3 项" not in ptext
+            assert "https://example.com" not in ptext
         final = payloads[-1]
         assert final["header"]["text_tag_list"][0]["text"]["content"] == "未完成"
         assert len(transport.sent_messages) == 2
@@ -688,28 +692,27 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
     assert card["header"] == cards.native_header("running", "Scribe")
     assert card["header"]["text_tag_list"][0]["text"]["content"] == "执行中"
     body = card["body"]["elements"][0]["columns"][0]["elements"]
-    assert [e.get("element_id") for e in body] == ["summary", "tasks", "history_panel"]
+    assert [e.get("element_id") for e in body] == ["summary", "history_panel"]
     cols = body[0]["columns"]
     elapsed, count = cols[0]["elements"][0], cols[1]["elements"][0]
     assert elapsed["content"] == "1 分 5 秒" and elapsed["text_size"] == "notation"
     assert elapsed["icon"]["token"] == "time_outlined"
     assert count["content"] == "1/4" and count["element_id"] == "progress_count"
-    assert count["icon"]["token"] == "check_outlined" and count["text_size"] == "notation"
+    assert count["icon"]["token"] == "multitask_outlined" and count["text_size"] == "notation"
     summary_text = json.dumps(body[0], ensure_ascii=False)
     assert "共 4 项" not in summary_text and "排队" not in summary_text and "执行中" not in summary_text
-    panel = body[2]
+    panel = body[1]
     assert panel["expanded"] is False and panel["header"]["title"]["content"] == "45 步"
     panel_text = json.dumps(panel["elements"], ensure_ascii=False)
     assert "超出卡片展示范围" in panel_text
     card_text = json.dumps(card, ensure_ascii=False)
     assert len(json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode()) <= cards.PROGRESS_ROW_BYTES
-    task_rows = body[1]["columns"][0]["elements"]
-    task_row_texts = [json.dumps(row, ensure_ascii=False).replace("&amp;", "&") for row in task_rows]
-    for idx, url in ((0, "https://x.com/real3720/status/2137171320094003424?2A=abc&s=20"),
-                     (1, "https://x.com/satyanadella/status/2137211713187713495?WB=x"),
-                     (3, "https://example.com/failed-only")):
-        assert task_row_texts[idx].count(url) == 1, (idx, url, task_row_texts[idx])
-    assert "worker exit 2" in task_row_texts[3]
+    # No per-task list/URLs/titles/errors on the progress card; only summary + folded history.
+    for forbidden in ("https://x.com/real3720/status/2137171320094003424?2A=abc&s=20",
+                      "https://x.com/satyanadella/status/2137211713187713495?WB=x",
+                      "https://example.com/failed-only", "已完成文章", "worker exit 2",
+                      "element_id\": \"tasks", "排队中", "处理中"):
+        assert forbidden not in card_text, forbidden
 
     result_card = cards.batch_result_card(snapshot, display_name="Scribe")
     result_rows = [el for el in result_card["body"]["elements"] if str(el.get("content", "")).startswith("**")]
@@ -749,7 +752,7 @@ async def test_single_message_five_links_candidate_and_card_count():
         assert len(calls) == 5
         assert len(transport.create_calls) == 2  # exactly one progress + one result card
         progress_cards = [cid for cid, payload in transport.create_calls
-                          if '"element_id": "tasks"' in json.dumps(payload, ensure_ascii=False)]
+                          if '"element_id": "summary"' in json.dumps(payload, ensure_ascii=False)]
         assert len(progress_cards) == 1
         assert transport.cards[progress_cards[0]]["messages"] == 1
         assert len(transport.sent_messages) == 2
@@ -953,7 +956,7 @@ async def test_restart_recovery_and_card_idempotency():
         assert len(invocations) == 2
         # No second progress card or duplicate progress/result messages after restart.
         assert len([c for c in transport.create_calls[:progress_card_count]
-                    if '"element_id": "tasks"' in json.dumps(c[1], ensure_ascii=False)]) >= 1
+                    if '"element_id": "summary"' in json.dumps(c[1], ensure_ascii=False)]) >= 1
         assert len(transport.sent_messages) == 2, transport.sent_messages
         assert len(transport.create_calls) == 2, transport.create_calls
         with sqlite3.connect(orch2.db_path) as conn:

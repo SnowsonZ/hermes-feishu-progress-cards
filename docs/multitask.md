@@ -74,10 +74,10 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL）。表：
   头部状态标签（执行中/已完成/未完成等 `STATUS` 语义）、顶部 `summary` 行、默认折叠的
   `history_panel`（标题 `N 步`，保留 `RECENT_STEPS=40` 步与 `PROGRESS_ROW_BYTES=27_000`
   字节边界及“有 N 步超出卡片展示范围”提示）。顶部 `summary` 行极简：先 `elapsed`（`time_outlined`
-  图标 + 用时），后面紧接 `progress_count`（`check_outlined` 图标 + `已完成任务数/总任务数`，
-  分子=done+reused，失败不计入；状态标签仍按原逻辑表达执行中/已完成/未完成）。`tasks` 区保持
-  每个 task 的状态（排队中/处理中/已完成/复用旧档/失败，失败带错误、完成带归档路径，URL 只
-  显示一次），任务生命周期事件写入 `task_events` 作为折叠历史步骤。每批只创建 1 张这样的进度卡
+  图标 + 用时），后面紧接 `progress_count`（`multitask_outlined` 多任务图标 + `已完成任务数/总任务数`，
+  分子=done+reused，失败不计入；状态标签仍按原逻辑表达执行中/已完成/未完成）。进度卡**不显示
+  逐 task 列表/不显示任务 URL**，仅保留顶部摘要和默认折叠的历史面板；任务生命周期事件写入
+  `task_events` 作为折叠历史步骤（标题/状态只在结果卡逐任务区展示）。每批只创建 1 张这样的进度卡
   （同一 card_id 经 `mt_update_card` 原地更新，sequence 单调、快照哈希去重、0.4s 防抖），
   绝不另建旧单轮进度卡。
 - **聚合结果卡**：finalize 时创建并发送一次，汇总所有任务：计数（完成/复用旧档/失败/总数）、
