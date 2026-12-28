@@ -1,6 +1,6 @@
 name: scribe-feishu-cards
 label: Scribe Feishu Cards
-version: 0.2.8
+version: 0.2.9
 requires_hermes: ">=1.1.0"
 description: Render one updating progress card and one final result card in Feishu or Lark direct messages, and aggregate multi-link archive tasks into one progress card and one result card.
 python_dependencies:
@@ -91,3 +91,8 @@ config_schema:
     default: 30
     label: History retention (days)
     description: Delete closed batch records, task events and worker logs older than this many days (0 keeps forever).
+  fast_reuse_enabled:
+    type: bool
+    default: true
+    label: Fast archive reuse
+    description: Reuse a complete existing archive via find_archive_source.py + render_archive_html.py without an LLM worker; fall back to the worker when missing or uncertain.

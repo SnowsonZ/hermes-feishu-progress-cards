@@ -15,8 +15,9 @@ from pathlib import Path
 
 from support import (
     FakeGateway, FakeTransport, Orchestrator, _query, bound_orchestrator, cards, fetch_batch,
-    fetch_tasks, make_event, make_files, make_orchestrator, multitask, prepare_fake_hermes,
-    success_output, success_runner, tempdir, wait_closed, wait_until,
+    fetch_tasks, install_fast_reuse_scripts, make_archive, make_event, make_files, make_orchestrator,
+    multitask, prepare_fake_hermes, success_output, success_runner, tempdir, wait_closed, wait_until,
+    write_fast_reuse_cfg,
 )
 
 ALL_URLS = [
@@ -1336,6 +1337,163 @@ async def test_single_task_hides_count_and_current_line_placeholder():
     print("PASS: single-task progress hides count and shows safe placeholder; multi-task count still shown")
 
 
+async def test_fast_reuse_hit_without_worker():
+    with tempdir() as tmp:
+        source = "https://x.com/alice/status/123?2A=tracking&s=20"
+        canonical = "https://x.com/alice/status/123"
+        md, html = make_archive(tmp, "fast-hit", source=canonical, title="快速复用标题", summary="快速复用摘要")
+        install_fast_reuse_scripts(tmp, {"find": {canonical: {"status": "found", "matches": [str(md)], "unreadable": 0}}})
+        calls = []
+
+        async def runner(task, prompt):
+            calls.append(task["url"])
+            return {"returncode": 0, "stdout": success_output("done", "不应调用", md, html), "stderr": ""}
+
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=2)
+        await orch.pre_dispatch(make_event(f"归档 {source}", message_id="m-fast"), FakeGateway())
+        await wait_closed(orch, 1)
+        await transport.wait_documents(1)
+        assert calls == []
+        task = (await fetch_tasks(orch, 1))[0]
+        assert task["status"] == "reused" and task["title"] == "快速复用标题" and task["summary"] == "快速复用摘要"
+        assert Path(task["md_path"]) == md.resolve() and Path(task["html_path"]) == html.resolve()
+        assert task["html_state"] == "sent"
+        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
+        assert len(transport.sent_documents) == 1 and Path(transport.sent_documents[0]["path"]) == html.resolve()
+        result_payload = transport.latest_payload(transport.result_card_id())
+        result_text = json.dumps(result_payload, ensure_ascii=False)
+        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+        assert "**♻️ 复用旧档**  快速复用标题" in result_text
+        assert "快速复用摘要" in result_text and "附件：已发送" in result_text
+        progress = transport.latest_payload(transport.progress_card_id())
+        assert "progress_count" not in json.dumps(progress, ensure_ascii=False)
+        assert _query(orch, "SELECT COUNT(*) n FROM task_events WHERE batch_id=1")[0]["n"] == 0
+        log_path = Path(task["log_path"])
+        assert log_path.is_file() and "fast-reuse" in log_path.read_text(encoding="utf-8")
+        # Replaying the message after close reuses the closed batch idempotently.
+        await orch.pre_dispatch(make_event(f"归档 {source}", message_id="m-fast"), FakeGateway())
+        await asyncio.sleep(0.1)
+        assert len(_query(orch, "SELECT id FROM batches")) == 1
+        assert len(transport.create_calls) == 2 and len(transport.sent_documents) == 1
+        await orch.stop()
+    print("PASS: fast archive reuse completes without worker/model; one card pair and one HTML attachment")
+
+
+async def test_fast_reuse_fallback_cases():
+    source = "https://example.com/fast-fallback"
+    cases = [
+        ("miss", None, "摘要", {"status": "not_found", "matches": [], "unreadable": 0}, "ok"),
+        ("unreadable", None, "摘要", {"status": "found", "unreadable": 1}, "ok"),
+        ("partial", "部分归档（仅推文文本）", "摘要", "found", "ok"),
+        ("no_summary", None, None, "found", "ok"),
+        ("render_fail", None, "摘要", "found", "fail"),
+        ("rejected", None, "摘要", "found", "rejected"),
+        ("bad_hash", None, "摘要", "found", "bad_hash"),
+        ("bad_md_hash", None, "摘要", "found", "bad_md_hash"),
+        ("missing_html", None, "摘要", "found", "missing_html"),
+        ("timeout", None, "摘要", "found", "timeout"),
+    ]
+    for name, status, summary, find_mode, render_mode in cases:
+        with tempdir() as tmp:
+            md, html = make_archive(tmp, name, source=source, title="回退标题", summary=summary, status=status)
+            if find_mode == "found":
+                find = {source: {"status": "found", "matches": [str(md)], "unreadable": 0}}
+            elif isinstance(find_mode, dict):
+                if find_mode.get("status") == "found":
+                    find_mode = {**find_mode, "matches": [str(md)]}
+                find = {source: find_mode}
+            cfg = {"find": find, "render_mode": "fail" if render_mode == "fail" else "ok"}
+            if render_mode not in ("ok", "fail"):
+                cfg["render_mode"] = render_mode
+            if render_mode == "timeout":
+                cfg["render_sleep"] = 0.2
+            install_fast_reuse_scripts(tmp, cfg)
+            calls = []
+
+            async def runner(task, prompt, _tmp=tmp):
+                calls.append(task["url"])
+                md2, html2 = make_files(_tmp, f"fb-{task['id']}")
+                return {"returncode": 0, "stdout": success_output("done", "回退完成", md2, html2), "stderr": ""}
+
+            old_timeout = multitask.FAST_REUSE_RENDER_TIMEOUT
+            if render_mode == "timeout":
+                multitask.FAST_REUSE_RENDER_TIMEOUT = 0.05
+            try:
+                orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1)
+                await orch.pre_dispatch(make_event(f"归档 {source}", message_id=f"m-fb-{name}"), FakeGateway())
+                await wait_closed(orch, 1)
+                await transport.wait_documents(1)
+            finally:
+                multitask.FAST_REUSE_RENDER_TIMEOUT = old_timeout
+            task = (await fetch_tasks(orch, 1))[0]
+            assert calls == [source], (name, calls)
+            assert task["status"] == "done" and task["title"] == "回退完成", (name, dict(task))
+            assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2, name
+            await orch.stop()
+    # Missing skill scripts and the explicit off switch both fall back to the worker.
+    for disabled in (False, True):
+        with tempdir() as tmp:
+            source = "https://example.com/fast-fallback"
+            md, html = make_archive(tmp, "fast", source=source, title="标题", summary="摘要")
+            if disabled:
+                install_fast_reuse_scripts(tmp, {"find": {source: {"status": "found", "matches": [str(md)], "unreadable": 0}}})
+            calls = []
+
+            async def runner(task, prompt, _tmp=tmp):
+                calls.append(task["url"])
+                md2, html2 = make_files(_tmp, f"fb-{task['id']}")
+                return {"returncode": 0, "stdout": success_output("done", "回退完成", md2, html2), "stderr": ""}
+
+            settings = {"fast_reuse_enabled": False} if disabled else {}
+            orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1, **settings)
+            await orch.pre_dispatch(make_event(f"归档 {source}", message_id=f"m-fb2-{disabled}"), FakeGateway())
+            await wait_closed(orch, 1)
+            await transport.wait_documents(1)
+            assert calls == [source] and len(transport.create_calls) == 2, disabled
+            await orch.stop()
+    print("PASS: fast reuse falls back to worker for miss/invalid/partial/damaged/timeout/missing script/disabled")
+
+
+async def test_fast_reuse_concurrent_dedupe():
+    with tempdir() as tmp:
+        sources = [f"https://example.com/fast-{i}" for i in range(5)]
+        find = {}
+        for i, source in enumerate(sources):
+            md, html = make_archive(tmp, f"fast-{i}", source=source, title=f"复用{i + 1}", summary=f"摘要{i + 1}")
+            find[source] = {"status": "found", "matches": [str(md)], "unreadable": 0}
+        install_fast_reuse_scripts(tmp, {"find": find})
+        calls = []
+
+        async def runner(task, prompt):
+            calls.append(task["url"])
+            raise AssertionError("fast-reused task must not start a worker")
+
+        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=6)
+        text = " ".join(f"归档 {source}" for source in sources) + f" 再重复 {sources[0]}"
+        await orch.pre_dispatch(make_event(text, message_id="m-multi-fast"), FakeGateway())
+        await wait_closed(orch, 1, timeout=8)
+        await transport.wait_documents(5)
+        assert calls == []
+        tasks = await fetch_tasks(orch, 1)
+        assert len(tasks) == 5 and all(t["status"] == "reused" for t in tasks), [dict(t) for t in tasks]
+        assert len({t["md_path"] for t in tasks}) == 5
+        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
+        assert len(transport.sent_documents) == 5 and len({d["path"] for d in transport.sent_documents}) == 5
+        assert _progress_count_from_card(transport.latest_payload(transport.progress_card_id())) == "5/5"
+        result_text = json.dumps(transport.latest_payload(transport.result_card_id()), ensure_ascii=False)
+        for i in range(1, 6):
+            assert f"**{i}. ♻️ 复用旧档**  复用{i}" in result_text, result_text
+        assert result_text.count("♻️ 复用旧档") == 5
+        await orch.stop()
+        orch2, transport2 = await bound_orchestrator(tmp, runner=runner, max_parallel=6)
+        await orch2.pre_dispatch(make_event(text, message_id="m-multi-fast"), FakeGateway())
+        await asyncio.sleep(0.1)
+        assert len(_query(orch2, "SELECT id FROM batches")) == 1
+        assert transport2.create_calls == [] and transport2.sent_documents == []
+        await orch2.stop()
+    print("PASS: concurrent fast-reuse batch has zero model calls, one card pair, deduped uploads, replay/restart idempotent")
+
+
 async def main():
     await test_helpers()
     await test_interception_guards()
@@ -1355,6 +1513,9 @@ async def main():
     await test_schema_migration_and_retention()
     await test_log_privacy_and_permissions()
     await test_result_card_layout_and_empty_attachments()
+    await test_fast_reuse_hit_without_worker()
+    await test_fast_reuse_fallback_cases()
+    await test_fast_reuse_concurrent_dedupe()
     await test_insert_while_running_and_grace_boundary()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()

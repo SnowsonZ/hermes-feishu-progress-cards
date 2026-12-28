@@ -51,6 +51,18 @@ SQLite：`plugin-data/scribe-feishu-cards/multitask.sqlite3`（WAL，`PRAGMA use
 
 ## Worker 隔离与并发
 
+- **已归档来源快速复用（`fast_reuse_enabled: true` 默认开启）**：在启动 LLM worker 之前，先用
+  skill 现有的 `scripts/find_archive_source.py <来源URL>`（与 worker 同一查重规则/同一 Archive 索引）
+  查找当前 Archive 的真实 Markdown：必须找到且唯一匹配、`unreadable=0`、文件位于
+  `knowledge/Archive/` 且不是符号链接/隐藏/暂存文件；frontmatter 不含 `status`/`completeness`/`coverage`
+  部分归档标记，且 `title`/`summary` 可可靠解析。随后运行同一 skill 的 `scripts/render_archive_html.py`
+  （无模型、无网络；已有合法 HTML 时不写入，缺失时与 worker 复用路径一样确定性生成），要求
+  `status=rendered`、`media_probe=live_ok`、`md_sha256`/`html_sha256`/`bytes` 与真实文件一致、HTML 位于
+  对应 `assets/<笔记名>/` 下。全部满足则直接以 `status=reused`（标题/摘要取旧档 frontmatter，
+  md/html 取实际路径）走现有 `_complete_task`/结果卡/附件发送流程，**不启动 Hermes 进程、不调用模型**。
+  任一条件不满足（未找到/多匹配/索引不可读/脚本缺失或超时/部分归档/元数据无法解析/产物损坏或哈希
+  不一致/media_probe 非 live_ok/配置关闭）都回退原 LLM worker 路径；不同 URL 或新内容不会被误复用（只认
+  find 脚本的 `source` 规范化匹配）。快速复用耗时通常为 find（约 0.2–0.3s）+ render 校验（约 3–4s）。
 - 默认 worker 命令：`hermes -p <profile> chat --format stream-json --oneshot -q <prompt>`（需要 Hermes
   1.1.0+）；`<profile>` 从插件 profile home 推导或由 `worker_profile` 配置。子进程使用
   `start_new_session=True`，拥有独立进程组；逐行读取 stdout JSONL，不向任何飞书渠道发送。
@@ -134,6 +146,7 @@ plugins:
         worker_extra_args: ""
         worker_cwd: ""
         history_retention_days: 30
+        fast_reuse_enabled: true
 display:
   busy_input_mode: queue
   platforms:

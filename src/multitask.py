@@ -18,6 +18,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 import uuid
 from contextlib import suppress
@@ -40,6 +41,9 @@ UUID_NAMESPACE = uuid.UUID("7a0d23d6-6f1e-4e5f-9a0b-7a8f4f3c2d11")
 TASK_TERMINAL = ("done", "reused", "failed")
 SCHEMA_VERSION = 1
 STREAM_EVENT_TYPES = {"system", "text", "tool_use", "tool_result", "result"}
+FAST_REUSE_FIND_TIMEOUT = 5.0
+FAST_REUSE_RENDER_TIMEOUT = 30.0
+ARCHIVE_SCRIPTS = ("find_archive_source.py", "render_archive_html.py")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
@@ -57,6 +61,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "worker_extra_args": (),
     "worker_cwd": "",
     "history_retention_days": 30.0,
+    "fast_reuse_enabled": True,
 }
 
 
@@ -84,6 +89,58 @@ def parse_stream_line(line: str) -> Optional[dict[str, Any]]:
 def _log_text(value: Any, limit: int = 4000) -> str:
     text = str(value or "")
     return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _frontmatter_scalar(frontmatter: str, key: str) -> Optional[str]:
+    match = re.search(rf"^{re.escape(key)}:\s*(.*)$", frontmatter, re.M)
+    if not match:
+        return None
+    raw = match.group(1).strip()
+    if not raw or raw in {"|", ">", "|-", ">-", "|+", ">+"}:
+        return None
+    if raw.startswith('"'):
+        try:
+            value = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(value, str):
+            return None
+    elif raw.startswith("'"):
+        if len(raw) < 2 or not raw.endswith("'"):
+            return None
+        value = raw[1:-1].replace("''", "'")
+    else:
+        value = raw
+    value = value.strip()
+    return value or None
+
+
+def fast_reuse_candidates(source: str) -> list[str]:
+    """Exact source first; X/Twitter status links also try their canonical status URL."""
+    candidates = [source]
+    x_match = X_STATUS_RE.match(source)
+    if x_match:
+        user, status_id = x_match.groups()
+        for url in (f"https://x.com/{user}/status/{status_id}",
+                    f"https://twitter.com/{user}/status/{status_id}"):
+            if url not in candidates:
+                candidates.append(url)
+    return candidates
+
+
+def fast_reuse_metadata(markdown_text: str) -> Optional[tuple[str, str]]:
+    """Return (title, summary) for a complete archive note, else None."""
+    match = re.match(r"\A---\s*\n([\s\S]*?)\n---(?:\s*\n|$)", markdown_text)
+    if not match:
+        return None
+    frontmatter = match.group(1)
+    if re.search(r"^(status|completeness|coverage)\s*:", frontmatter, re.M):
+        return None
+    title = _frontmatter_scalar(frontmatter, "title")
+    summary = _frontmatter_scalar(frontmatter, "summary")
+    if not title or not summary:
+        return None
+    return title, summary
 
 
 def stable_uuid(*parts: Any) -> str:
@@ -238,6 +295,7 @@ class Orchestrator:
                 merged[key] = value
         self.settings = self._coerce_settings(merged)
         self.enabled = bool(self.settings["enabled"])
+        self.profile_home = Path(profile_home) if profile_home else None
         self.data_dir = Path(data_dir)
         self.db_path = Path(store_path) if store_path else self.data_dir / "multitask.sqlite3"
         self.log_dir = Path(log_dir) if log_dir else self.data_dir / "worker-logs"
@@ -298,6 +356,7 @@ class Orchestrator:
             "worker_extra_args": extra_args,
             "worker_cwd": str(raw.get("worker_cwd") or ""),
             "history_retention_days": as_float("history_retention_days", 0.0),
+            "fast_reuse_enabled": raw.get("fast_reuse_enabled", True) not in (False, "false", "0", 0),
         }
 
     # ── database ─────────────────────────────────────────────────────────
@@ -837,6 +896,173 @@ class Orchestrator:
         if handle:
             handle.cancel()
 
+    def _skill_script(self, name: str) -> Optional[Path]:
+        bases: list[Path] = []
+        if self.profile_home is not None:
+            bases.append(self.profile_home)
+        if self.profile_name:
+            bases.append(Path.home() / ".hermes" if self.profile_name == "default"
+                         else Path.home() / ".hermes" / "profiles" / self.profile_name)
+        seen: set[str] = set()
+        for base in bases:
+            key = str(base)
+            if key in seen:
+                continue
+            seen.add(key)
+            path = base / "skills" / "note-taking" / "article-archival" / "scripts" / name
+            if path.is_file() and not path.is_symlink():
+                return path
+        return None
+
+    def _hermes_home(self) -> Optional[Path]:
+        if self.profile_home is None:
+            return None
+        if self.profile_home.parent.name == "profiles":
+            return self.profile_home.parent.parent
+        if self.profile_home.name == ".hermes":
+            return self.profile_home
+        return self.profile_home.parent
+
+    def _script_env(self, *, render: bool) -> dict[str, str]:
+        env = os.environ.copy()
+        hermes_home = self._hermes_home()
+        if hermes_home is not None:
+            env.setdefault("HERMES_HOME", str(hermes_home))
+        if render:
+            agent_dir = Path.home() / ".hermes" / "hermes-agent"
+            if agent_dir.is_dir():
+                existing = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = str(agent_dir) + (os.pathsep + existing if existing else "")
+        return env
+
+    async def _run_json_script(self, script: Path, args: list[str], *, timeout: float,
+                               env: dict[str, str]) -> Optional[dict[str, Any]]:
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(script), *args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                with suppress(Exception):
+                    proc.kill()
+                with suppress(Exception):
+                    await proc.wait()
+            logger.debug("Scribe archive script timed out: %s", script.name)
+            return None
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                with suppress(Exception):
+                    proc.kill()
+                await proc.wait()
+            raise
+        except Exception:
+            logger.debug("Scribe archive script failed to start: %s", script.name, exc_info=True)
+            return None
+        if proc.returncode != 0:
+            logger.debug("Scribe archive script exited %s: %s", proc.returncode, script.name)
+            return None
+        for line in reversed(stdout.decode("utf-8", "replace").splitlines()):
+            text = line.strip()
+            if not text.startswith("{"):
+                continue
+            try:
+                payload = json.loads(text)
+            except Exception:
+                continue
+            if isinstance(payload, dict):
+                return payload
+        return None
+
+    @staticmethod
+    def _archive_note_ok(path: Path) -> bool:
+        if path.is_symlink() or path.suffix.lower() != ".md" or path.name.endswith(".staging.md"):
+            return False
+        roots = [parent for parent in path.parents
+                 if parent.name == "Archive" and parent.parent.name == "knowledge"]
+        if not roots:
+            return False
+        try:
+            relative = path.relative_to(roots[0])
+        except ValueError:
+            return False
+        if len(relative.parts) < 2 or any(part.startswith(".") for part in relative.parts):
+            return False
+        return path.is_file()
+
+    async def _fast_reuse(self, task: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Deterministically reuse a complete existing archive without starting an LLM worker."""
+        if not self.settings.get("fast_reuse_enabled", True):
+            return None
+        source = str(task.get("url") or "").strip()
+        if not source:
+            return None
+        find_script = self._skill_script(ARCHIVE_SCRIPTS[0])
+        render_script = self._skill_script(ARCHIVE_SCRIPTS[1])
+        if find_script is None or render_script is None:
+            return None
+        found = None
+        find_env = self._script_env(render=False)
+        for candidate in fast_reuse_candidates(source):
+            result = await self._run_json_script(
+                find_script, [candidate], timeout=FAST_REUSE_FIND_TIMEOUT, env=find_env)
+            if not result or int(result.get("unreadable") or 0) != 0:
+                return None
+            if result.get("status") == "found":
+                found = result
+                break
+        if not found:
+            return None
+        matches = found.get("matches")
+        if not isinstance(matches, list) or len(matches) != 1:
+            return None
+        try:
+            md_path = Path(str(matches[0])).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        if not self._archive_note_ok(md_path):
+            return None
+        try:
+            raw = md_path.read_bytes()
+            metadata = fast_reuse_metadata(raw.decode("utf-8-sig"))
+        except (OSError, UnicodeError):
+            return None
+        if metadata is None:
+            return None
+        title, summary = metadata
+        rendered = await self._run_json_script(
+            render_script, [str(md_path)], timeout=FAST_REUSE_RENDER_TIMEOUT, env=self._script_env(render=True))
+        if not rendered or rendered.get("status") != "rendered" or rendered.get("media_probe") != "live_ok":
+            return None
+        if rendered.get("md_sha256") != hashlib.sha256(raw).hexdigest():
+            return None
+        html_value = rendered.get("html")
+        if not isinstance(html_value, str) or not html_value:
+            return None
+        try:
+            html_path = Path(html_value).expanduser().resolve(strict=True)
+            assets_dir = (md_path.parent / "assets" / md_path.stem).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        if (html_path.is_symlink() or not html_path.is_file()
+                or html_path.suffix.lower() not in (".html", ".htm")
+                or assets_dir not in html_path.parents):
+            return None
+        try:
+            html_bytes = html_path.read_bytes()
+        except OSError:
+            return None
+        if (not html_bytes or rendered.get("html_sha256") != hashlib.sha256(html_bytes).hexdigest()
+                or rendered.get("bytes") != len(html_bytes)):
+            return None
+        return {"status": "reused", "title": title, "summary": summary,
+                "md_path": str(md_path), "html_path": str(html_path), "error": ""}
+
     async def _spawn_worker_subprocess(self, task: sqlite3.Row, prompt: str) -> dict[str, Any]:
         binary = self.settings["worker_bin"] or _find_hermes_bin()
         args = [binary]
@@ -1097,6 +1323,16 @@ class Orchestrator:
         tid = int(task["id"])
         batch_id = int(task["batch_id"])
         try:
+            fast = None
+            try:
+                fast = await self._fast_reuse(dict(task))
+            except Exception:
+                logger.debug("Scribe archive fast-reuse precheck failed", exc_info=True)
+            if fast is not None:
+                log_path = self._write_log(task, f"fast-reuse task={tid} status=reused\n")
+                self._complete_task(tid, fast, log_path)
+                logger.info("Scribe task %s reused via archive fast path", tid)
+                return
             prompt = build_worker_prompt(dict(task))
             result_awaitable = (self._runner(dict(task), prompt) if self._runner is not None
                                 else self._spawn_worker_subprocess(task, prompt))  # type: ignore[arg-type]

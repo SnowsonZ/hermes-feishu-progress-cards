@@ -234,3 +234,62 @@ def prepare_fake_hermes(tmp: Path, name="fake_hermes.py") -> Path:
     shutil.copyfile(ROOT / "tests" / "fixtures" / "fake_hermes.py", target)
     target.chmod(target.stat().st_mode | 0o100)
     return target
+
+
+def make_archive(tmp: Path, name: str, *, source: str, title: str, summary=None,
+                 status=None, html=True):
+    root = tmp / "vault" / "knowledge" / "Archive" / "2026-12-28"
+    root.mkdir(parents=True, exist_ok=True)
+    md = root / f"{name}.md"
+    lines = ["---", "date: 2026-12-28", "type: article",
+             f"title: {json.dumps(title, ensure_ascii=False)}",
+             f"source: {json.dumps(source, ensure_ascii=False)}"]
+    if summary is not None:
+        lines.append(f"summary: {json.dumps(summary, ensure_ascii=False)}")
+    if status is not None:
+        lines.append(f"status: {json.dumps(status, ensure_ascii=False)}")
+    lines += ["---", "", f"# {title}", "", "正文内容。", ""]
+    md.write_text("\n".join(lines), encoding="utf-8")
+    html_path = root / "assets" / name / "html-versions" / "v1" / f"{name}.html"
+    if html:
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_text(f"<html><body>{title}</body></html>", encoding="utf-8")
+    return md, html_path
+
+
+def install_fast_reuse_scripts(tmp: Path, cfg: dict):
+    scripts = tmp / "profile" / "skills" / "note-taking" / "article-archival" / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    (scripts / "find_archive_source.py").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json,sys,time\nfrom pathlib import Path\n"
+        "cfg=json.loads((Path(__file__).with_name('fast_reuse_cfg.json')).read_text())\n"
+        "if cfg.get('find_sleep'): time.sleep(cfg['find_sleep'])\n"
+        "source=sys.argv[1] if len(sys.argv)>1 else ''\n"
+        "r=cfg.get('find',{}).get(source, cfg.get('find_default',{'status':'not_found','matches':[],'unreadable':0}))\n"
+        "print(json.dumps(r, ensure_ascii=False))\n", encoding="utf-8")
+    (scripts / "render_archive_html.py").write_text(
+        "#!/usr/bin/env python3\n"
+        "import hashlib,json,sys,time\nfrom pathlib import Path\n"
+        "cfg=json.loads((Path(__file__).with_name('fast_reuse_cfg.json')).read_text())\n"
+        "if cfg.get('render_sleep'): time.sleep(cfg['render_sleep'])\n"
+        "mode=cfg.get('render_mode','ok')\n"
+        "if mode=='fail': print(json.dumps({'status':'failed','error':'mock'})); raise SystemExit(1)\n"
+        "md=Path(sys.argv[1]); raw=md.read_bytes()\n"
+        "root=md.parent/'assets'/md.stem/'html-versions'\n"
+        "htmls=sorted(root.rglob('*.html')) if root.exists() else []\n"
+        "if not htmls: print(json.dumps({'status':'failed','error':'missing html'})); raise SystemExit(1)\n"
+        "html=htmls[-1]; hb=html.read_bytes()\n"
+        "res={'status':'rendered','html':str(html),'html_sha256':hashlib.sha256(hb).hexdigest(),"
+        "'bytes':len(hb),'md_sha256':hashlib.sha256(raw).hexdigest(),'media_probe':'live_ok'}\n"
+        "if mode=='rejected': res['media_probe']='rejected'\n"
+        "if mode=='bad_hash': res['html_sha256']='0'*64\n"
+        "if mode=='bad_md_hash': res['md_sha256']='0'*64\n"
+        "if mode=='missing_html': res['html']=str(html)+'.missing'\n"
+        "print(json.dumps(res, ensure_ascii=False))\n", encoding="utf-8")
+    write_fast_reuse_cfg(tmp, cfg)
+
+
+def write_fast_reuse_cfg(tmp: Path, cfg: dict):
+    scripts = tmp / "profile" / "skills" / "note-taking" / "article-archival" / "scripts"
+    (scripts / "fast_reuse_cfg.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
