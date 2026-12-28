@@ -8,7 +8,7 @@ from time import monotonic
 RECENT_STEPS = 40
 MAX_RESULT_BYTES = 22_000
 PROGRESS_ROW_BYTES = 27_000  # Leave room for CardKit's header and containers under its 30 KB limit.
-DEFAULT_DISPLAY_NAME = "Scribe"
+DEFAULT_DISPLAY_NAME = "Feishu Cards"
 ICONS = {"tool": "setting_outlined", "progress": "chat_outlined"}
 STATUS = {
     "running": ("执行中", "wathet", "wathet"),
@@ -30,6 +30,39 @@ TOOL_DISPLAY = {
     "browser_exec": ("操作浏览器", "browser-mac_outlined"),
     "skill_view": ("读取技能", "wiki-book_outlined"),
 }
+
+
+DEFAULT_TASK_LABELS = {
+    "queued": "⏳ 排队中",
+    "running": "🔄 处理中",
+    "done": "✅ 已完成",
+    "reused": "♻️ 复用",
+    "failed": "❌ 失败",
+}
+
+
+@dataclass(frozen=True)
+class CardLabels:
+    queued: str = DEFAULT_TASK_LABELS["queued"]
+    running: str = DEFAULT_TASK_LABELS["running"]
+    done: str = DEFAULT_TASK_LABELS["done"]
+    reused: str = DEFAULT_TASK_LABELS["reused"]
+    failed: str = DEFAULT_TASK_LABELS["failed"]
+    source_prefix: str = "来源"
+    path_prefix: str = "结果"
+    attachment_prefix: str = "附件"
+    error_prefix: str = "错误"
+    status_prefix: str = "状态"
+
+    def task_label(self, status: str) -> str:
+        return getattr(self, status, status if isinstance(status, str) else str(status))
+
+    def plain_label(self, status: str) -> str:
+        label = self.task_label(status)
+        return label.split(" ", 1)[1] if " " in label else label
+
+
+DEFAULT_LABELS = CardLabels()
 
 
 def line_text(text: str, limit: int = 150) -> str:
@@ -257,13 +290,7 @@ def result_card(content, *, display_name=DEFAULT_DISPLAY_NAME):
 
 
 # ── Multi-task batch cards ───────────────────────────────────────────────
-BATCH_TASK_LABELS = {
-    "queued": "⏳ 排队中",
-    "running": "🔄 处理中",
-    "done": "✅ 已完成",
-    "reused": "♻️ 复用旧档",
-    "failed": "❌ 失败",
-}
+BATCH_TASK_LABELS = DEFAULT_TASK_LABELS
 BATCH_PROGRESS_FALLBACK = "暂无较早步骤"
 
 
@@ -379,10 +406,10 @@ def batch_progress_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
     return build(history_rows, total_steps)
 
 
-def _result_row(task, summary_limit, path_limit, *, show_index=True):
+def _result_row(task, summary_limit, path_limit, *, show_index=True, labels=DEFAULT_LABELS):
     index = task.get("index", 0)
     status = task.get("status", "queued")
-    label = BATCH_TASK_LABELS.get(status, status)
+    label = labels.task_label(status)
     title = str(task.get("title") or "").strip()
     raw_url = task.get("url") or ""
     url = line_text(str(raw_url), 96) if raw_url else ""
@@ -390,33 +417,37 @@ def _result_row(task, summary_limit, path_limit, *, show_index=True):
     prefix = f"{index}. " if show_index else ""
     lines = [f"**{prefix}{label}**  {heading}"]
     if url and title and status in {"queued", "running", "failed"} and url not in heading:
-        lines.append(f"来源：{url}")
+        lines.append(f"{labels.source_prefix}：{url}")
     if status in {"done", "reused"}:
         if task.get("summary") and summary_limit > 0:
             lines.append(safe_markdown(line_text(str(task["summary"]), summary_limit)))
         if task.get("path"):
-            lines.append(f"归档：`{line_text(str(task['path']), path_limit)}`")
-        if task.get("html_path"):
-            if task.get("html_state") == "sent":
-                lines.append(f"附件：已发送 {safe_markdown(line_text(str(task['html_path']).rsplit('/', 1)[-1], 70))}")
-            elif task.get("html_state") == "failed":
-                lines.append(f"附件：发送失败 — {safe_markdown(line_text(str(task.get('html_error') or '未知错误'), 70))}")
-            elif task.get("html_state") == "duplicate":
-                lines.append("附件：同源复用，不重复发送")
-            elif task.get("html_error"):
-                lines.append(f"附件：未提供 — {safe_markdown(line_text(str(task['html_error']), 70))}")
+            lines.append(f"{labels.path_prefix}：`{line_text(str(task['path']), path_limit)}`")
+        attachment_prefix = labels.attachment_prefix
+        attachment_path = task.get("attachment_path")
+        attachment_state = task.get("attachment_state")
+        attachment_error = task.get("attachment_error")
+        if attachment_path:
+            if attachment_state == "sent":
+                lines.append(f"{attachment_prefix}：已发送 {safe_markdown(line_text(str(attachment_path).rsplit('/', 1)[-1], 70))}")
+            elif attachment_state == "failed":
+                lines.append(f"{attachment_prefix}：发送失败 — {safe_markdown(line_text(str(attachment_error or '未知错误'), 70))}")
+            elif attachment_state == "duplicate":
+                lines.append(f"{attachment_prefix}：同源复用，不重复发送")
+            elif attachment_error:
+                lines.append(f"{attachment_prefix}：未提供 — {safe_markdown(line_text(str(attachment_error), 70))}")
             else:
-                lines.append("附件：随后单独发送")
-        elif task.get("html_error"):
-            lines.append(f"附件：未提供 — {safe_markdown(line_text(str(task['html_error']), 70))}")
+                lines.append(f"{attachment_prefix}：随后单独发送")
+        elif attachment_error:
+            lines.append(f"{attachment_prefix}：未提供 — {safe_markdown(line_text(str(attachment_error), 70))}")
     elif status == "failed":
-        lines.append(f"错误：{safe_markdown(line_text(str(task.get('error') or '未知错误'), 160))}")
+        lines.append(f"{labels.error_prefix}：{safe_markdown(line_text(str(task.get('error') or '未知错误'), 160))}")
     else:
-        lines.append("状态：" + ("等待处理" if status == "queued" else "处理中"))
+        lines.append(f"{labels.status_prefix}：" + ("等待处理" if status == "queued" else "处理中"))
     return markdown(None, "\n".join(lines))
 
 
-def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
+def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME, labels=DEFAULT_LABELS):
     """Clean result card: no global totals, attachment summary or status tag in the header."""
     _, counts = _batch_counts(snapshot)
     tasks = snapshot.get("tasks", [])
@@ -432,19 +463,19 @@ def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME):
             elements = [markdown(None, "暂无任务结果")]
         return _batch_card(display_name, elements)
 
-    detail_rows = [_result_row(task, summary_limit, path_limit, show_index=show_index) for task in tasks]
+    detail_rows = [_result_row(task, summary_limit, path_limit, show_index=show_index, labels=labels) for task in tasks]
     # Fit within Feishu's card limit without losing per-task titles/status/paths.
     for limit in (120, 80, 40, 0):
         if len(json.dumps(build(detail_rows), ensure_ascii=False).encode("utf-8")) <= MAX_RESULT_BYTES:
             break
-        detail_rows = [_result_row(task, limit, 80, show_index=show_index) for task in tasks]
+        detail_rows = [_result_row(task, limit, 80, show_index=show_index, labels=labels) for task in tasks]
     document = build(detail_rows)
     if len(json.dumps(document, ensure_ascii=False).encode("utf-8")) > MAX_RESULT_BYTES:
         # Extremely large batch: keep every task's title/status/path in compact rows.
         compact = []
         for task in tasks:
             index = task.get("index", 0)
-            label_text = BATCH_TASK_LABELS.get(task.get("status", "queued"), task.get("status", ""))
+            label_text = labels.task_label(task.get("status", "queued"))
             title = safe_markdown(_task_heading(task, 40))
             tail = task.get("error") if task.get("status") == "failed" else task.get("path")
             prefix = f"{index}. " if show_index else ""

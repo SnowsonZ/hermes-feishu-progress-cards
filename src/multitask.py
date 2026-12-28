@@ -1,4 +1,4 @@
-"""Persistent multi-task batching for Feishu archive requests.
+"""Persistent multi-task batching for Feishu direct-message requests.
 
 Every inbound Feishu DM link becomes an independent task. Tasks in one active batch
 share a single progress card (updated in place) and a single aggregated result card.
@@ -18,33 +18,30 @@ import shutil
 import signal
 import sqlite3
 import subprocess
-import sys
 import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .cards import RECENT_STEPS, TOOL_DISPLAY, line_text, batch_progress_card, batch_result_card
-from . import wechat_prefetch
+from .cards import (
+    DEFAULT_DISPLAY_NAME, DEFAULT_LABELS, RECENT_STEPS, TOOL_DISPLAY, batch_progress_card,
+    batch_result_card, line_text,
+)
+from .extensions import (
+    DEFAULT_MARKER_PREFIX, ExecutorRegistry, RuntimeContext, TaskExecutor, TaskResult,
+    coerce_result,
+)
+from .targets import extract_urls, normalize_source_key
 
 logger = logging.getLogger(__name__)
 
-URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
-TRAILING_PUNCT = ".,;:!?)]}>，。；：！？）】」』\"'"
-X_STATUS_RE = re.compile(
-    r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([^/]+)/status/(\d+)", re.IGNORECASE
-)
-TRACKING_KEYS = {"fbclid", "gclid", "igshid", "mc_cid", "mc_eid", "ref_src", "ref_url"}
 UUID_NAMESPACE = uuid.UUID("7a0d23d6-6f1e-4e5f-9a0b-7a8f4f3c2d11")
 
 TASK_TERMINAL = ("done", "reused", "failed")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 STREAM_EVENT_TYPES = {"system", "text", "tool_use", "tool_result", "result"}
-FAST_REUSE_FIND_TIMEOUT = 5.0
-FAST_REUSE_RENDER_TIMEOUT = 30.0
-ARCHIVE_SCRIPTS = ("find_archive_source.py", "render_archive_html.py")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
@@ -62,9 +59,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "worker_extra_args": (),
     "worker_cwd": "",
     "history_retention_days": 30.0,
-    "fast_reuse_enabled": True,
-    "wechat_prefetch_enabled": True,
-    "wechat_prefetch_timeout_seconds": 8.0,
 }
 
 
@@ -94,195 +88,8 @@ def _log_text(value: Any, limit: int = 4000) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def _frontmatter_scalar(frontmatter: str, key: str) -> Optional[str]:
-    match = re.search(rf"^{re.escape(key)}:\s*(.*)$", frontmatter, re.M)
-    if not match:
-        return None
-    raw = match.group(1).strip()
-    if not raw or raw in {"|", ">", "|-", ">-", "|+", ">+"}:
-        return None
-    if raw.startswith('"'):
-        try:
-            value = json.loads(raw)
-        except Exception:
-            return None
-        if not isinstance(value, str):
-            return None
-    elif raw.startswith("'"):
-        if len(raw) < 2 or not raw.endswith("'"):
-            return None
-        value = raw[1:-1].replace("''", "'")
-    else:
-        value = raw
-    value = value.strip()
-    return value or None
-
-
-def fast_reuse_candidates(source: str) -> list[str]:
-    """Exact source first; X/Twitter status links also try their canonical status URL."""
-    candidates = [source]
-    x_match = X_STATUS_RE.match(source)
-    if x_match:
-        user, status_id = x_match.groups()
-        for url in (f"https://x.com/{user}/status/{status_id}",
-                    f"https://twitter.com/{user}/status/{status_id}"):
-            if url not in candidates:
-                candidates.append(url)
-    return candidates
-
-
-def fast_reuse_metadata(markdown_text: str) -> Optional[tuple[str, str]]:
-    """Return (title, summary) for a complete archive note, else None."""
-    match = re.match(r"\A---\s*\n([\s\S]*?)\n---(?:\s*\n|$)", markdown_text)
-    if not match:
-        return None
-    frontmatter = match.group(1)
-    if re.search(r"^(status|completeness|coverage)\s*:", frontmatter, re.M):
-        return None
-    title = _frontmatter_scalar(frontmatter, "title")
-    summary = _frontmatter_scalar(frontmatter, "summary")
-    if not title or not summary:
-        return None
-    return title, summary
-
-
 def stable_uuid(*parts: Any) -> str:
     return str(uuid.uuid5(UUID_NAMESPACE, "|".join(str(part) for part in parts)))
-
-
-def extract_urls(text: str) -> list[str]:
-    urls: list[str] = []
-    for match in URL_RE.findall(text or ""):
-        cleaned = match.rstrip(TRAILING_PUNCT)
-        if cleaned and cleaned not in urls:
-            urls.append(cleaned)
-    return urls
-
-
-def normalize_source_key(url: str) -> str:
-    """Stable identity for duplicate and in-batch dedupe checks."""
-    url = (url or "").strip()
-    x_match = X_STATUS_RE.match(url)
-    if x_match:
-        return f"x:{x_match.group(1).lower()}:{x_match.group(2)}"
-    try:
-        parts = urlsplit(url)
-    except Exception:
-        return url.rstrip("/")
-    query = []
-    for key, value in parse_qsl(parts.query, keep_blank_values=True):
-        lowered = key.lower()
-        if lowered in TRACKING_KEYS or lowered.startswith("utm_"):
-            continue
-        query.append((key, value))
-    query.sort()
-    host = (parts.hostname or "").lower()
-    if host.startswith("www."):
-        host = host[4:]
-    path = parts.path.rstrip("/") or "/"
-    return urlunsplit((parts.scheme.lower() or "https", host, path, urlencode(query), ""))
-
-
-def build_worker_prompt(task: dict[str, Any], *, prefetch: Optional[dict[str, Any]] = None) -> str:
-    marker = f"SCRIBE-MULTITASK:{task['id']}"
-    prompt = (
-        f"{marker}\n"
-        f"[独立归档任务 #{task['id']}]\n"
-        "你正在以 scribe 身份在独立会话中处理一条任务；不要等待或引用其他任务。\n"
-        f"来源链接：{task.get('url') or ''}\n"
-        "用户原始消息（可能包含多个链接；本任务只处理“来源链接”这一条，消息中的其他链接一律忽略）：\n"
-        f"{task.get('text') or ''}\n\n"
-    )
-    if prefetch and prefetch.get("ok"):
-        candidates = prefetch.get("vision_candidates") or []
-        if candidates:
-            candidate_text = "；".join(
-                f"#{item.get('index')}/rank{item.get('rank')}"
-                f"（{'推荐' if item.get('recommended') else '备选'}，score={item.get('score', 0)}，"
-                f"图注={item.get('caption') or item.get('alt') or '无'}，"
-                f"下文={line_text(item.get('context_after') or '', 60) or '无'}）"
-                for item in candidates
-            )
-        else:
-            candidate_text = "无高置信候选（正文/图注已足够理解时可不调用 vision）"
-        summary = prefetch.get("image_summary") or {}
-        prompt += (
-            "预取素材（插件已用 curl + Python 配方确定性抓取；成功。不要再用 browser / web_extract / curl 重复抓取同一篇文章，直接读取以下素材开始归档）：\n"
-            f"- 可读素材（元信息+正文+图片清单与上下文）：{prefetch.get('material_md')}\n"
-            f"- 结构化素材 JSON（含正文、全部图片 URL/data-src/alt/图注/上下文/分类）：{prefetch.get('material_json')}\n"
-            f"- 正文纯文本：{prefetch.get('body_path')}\n"
-            f"- 已提取要点：标题={prefetch.get('title') or '空'}；公众号={prefetch.get('account') or '空'}；"
-            f"作者={prefetch.get('author') or '空'}；发布时间={prefetch.get('publish_time') or '空'}；"
-            f"正文约 {prefetch.get('body_len') or 0} 字；图片 {summary.get('total', prefetch.get('image_count', 0))} 张"
-            f"（候选 {summary.get('candidates', len(candidates))}，已过滤 {summary.get('skipped', 0)}）。\n"
-            "- 这是已抓取的来源快照；仍按当前 profile 主规则与 article-archival skill 核验、写作、查重、落盘并生成 HTML；"
-            "不要因预取而省略必要核查或臆造内容。若素材与页面不一致或确有关键缺口（如关键图表信息缺失），只针对缺口补充提取。\n"
-            "图片与 vision 规则（务必遵守，避免无效调用）：\n"
-            "- 素材已对图片做确定性去占位/去重/去装饰广告/尺寸过滤，并按正文上下文排序；原始图片信息完整保留在 material.json，不要删除关键图片。\n"
-            f"- vision 候选（仅为确定性预判/排序，不是必须核验的清单）：{candidate_text}。\n"
-            "- 选配图时结合 material.json 的全部图片清单、正文语境和原文图注自行判断，不要局限于候选清单；"
-            "直接支撑核心机制、数据对比或关键证据的图（如片场/多机位、三维重建/高斯、软件界面、流程图）应优先保留并写明来源与图注。\n"
-            "- 默认优先依据正文、图注、alt 与上下文写作并按需保留原图（可按 skill 注明未做独立视觉核验）；"
-            "若保留的关键图（数据图表、软件界面、流程/重建截图等）含正文与图注未给出的可见文字、数字、界面标签或流程标注，"
-            "且这些信息实质影响核心论证，应视为“正文与图注不足以说明”，调用 vision_analyze 核验图意并转录关键可见文字/图号。\n"
-            "- 单篇通常不超过 2 次 vision：先核验最关键的 1 张；仅当第二张图分别支撑另一个核心论点且其可见信息无法从正文/图注确认时才核验第 2 张。"
-            "禁止为候选清单逐张调用 vision，禁止对同一张图重复调用，不要用 delegate_task/子代理批量做图片视觉核验。\n"
-            "- 若确需核验，先把该候选图下载/保存为本地文件再调用 vision_analyze；本环境会拦截远程图片 URL（blocked URL），不要直接对远程 URL 调用。\n"
-            "- 不要对分类为 skipped 的装饰/广告/重复/占位/过小图片调用 vision；不要臆造未核验的图意。"
-            "skipped 只是 vision 优先级预判，不会删除材料，关键原图信息始终保留在 material.json。"
-            "若正文明确显示某张被筛掉的图实质支撑核心证据，可先核对原始信息再按需复核，不得因预判漏掉必要核验。\n"
-            "- 需要保留的关键原图仍按 skill 保存到对应 assets/<笔记名>/ 并在正文就近插入。\n\n"
-        )
-    prompt += (
-        "要求：\n"
-        "1. 只处理上面这一条来源；按当前 profile 的主规则与适用 skill（article-archival 等）完成归档/阅读请求。\n"
-        "2. 若该来源已有正式归档，复用旧档，不重复创建笔记；若没有，则写入 Markdown 并生成/确认单文件离线 HTML 阅读附件。\n"
-        "3. 不要向任何聊天渠道发送消息；只输出最终回复。\n"
-        "4. 最终回复末尾附加一个 ```json 代码块，字段："
-        '{"status":"done|reused|failed","title":"标题","summary":"一两句核心摘要",'
-        '"md_path":"Markdown 绝对路径或空","html_path":"HTML 绝对路径或空","error":"失败原因或空"}。\n'
-        "5. status=done/reused 时 md_path 必须指向实际存在的 Markdown 文件，html_path 指向实际存在的 HTML 附件；"
-        "status=failed 时填写 error。\n"
-    )
-    return prompt
-
-
-def parse_worker_output(stdout: str) -> dict[str, Any]:
-    blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", stdout or "", flags=re.DOTALL | re.IGNORECASE)
-    candidates = blocks[-3:][::-1] if blocks else []
-    if not candidates:
-        # Some workers omit the fence; take the last JSON-looking line/object.
-        stripped = (stdout or "").strip()
-        if stripped.startswith("{") and stripped.endswith("}"):
-            candidates = [stripped]
-        else:
-            for line in reversed(stripped.splitlines()):
-                line = line.strip()
-                if line.startswith("{") and line.endswith("}"):
-                    candidates.append(line)
-                    break
-    last_error: Optional[Exception] = None
-    for candidate in candidates:
-        try:
-            data = json.loads(candidate)
-        except Exception as exc:
-            last_error = exc
-            continue
-        if not isinstance(data, dict):
-            continue
-        status = str(data.get("status") or "").strip().lower()
-        if status not in {"done", "reused", "failed"}:
-            last_error = ValueError(f"invalid status {status!r}")
-            continue
-        return {
-            "status": status,
-            "title": str(data.get("title") or "").strip(),
-            "summary": str(data.get("summary") or "").strip(),
-            "md_path": str(data.get("md_path") or "").strip(),
-            "html_path": str(data.get("html_path") or "").strip(),
-            "error": str(data.get("error") or "").strip(),
-        }
-    raise ValueError(f"worker output has no valid result JSON block ({last_error})")
 
 
 def _clean_path(value: str) -> str:
@@ -329,11 +136,13 @@ class Orchestrator:
         settings: Optional[dict[str, Any]] = None,
         runner: Optional[Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]] = None,
         transport: Any = None,
-        display_name: str = "Scribe",
+        display_name: str = DEFAULT_DISPLAY_NAME,
         profile_home: str | Path | None = None,
         store_path: str | Path | None = None,
         log_dir: str | Path | None = None,
         adapter_provider: Optional[Callable[[], Any]] = None,
+        registry: Optional[ExecutorRegistry] = None,
+        executor: Optional[TaskExecutor] = None,
     ) -> None:
         merged = dict(DEFAULT_SETTINGS)
         for key, value in (settings or {}).items():
@@ -345,10 +154,15 @@ class Orchestrator:
         self.data_dir = Path(data_dir)
         self.db_path = Path(store_path) if store_path else self.data_dir / "multitask.sqlite3"
         self.log_dir = Path(log_dir) if log_dir else self.data_dir / "worker-logs"
-        self.prefetch_dir = self.data_dir / "prefetch"
-        self.display_name = display_name or "Scribe"
+        self.display_name = display_name or DEFAULT_DISPLAY_NAME
         self.profile_name = self.settings.get("worker_profile") or _profile_name_from_home(
             Path(profile_home) if profile_home else None
+        )
+        self._registry = registry if registry is not None else ExecutorRegistry(default=executor)
+        self._runtime_context = RuntimeContext(
+            data_dir=self.data_dir, log_dir=self.log_dir,
+            profile_home=self.profile_home, profile_name=self.profile_name,
+            settings=dict(self.settings),
         )
         self._runner = runner
         self._transport = transport
@@ -403,9 +217,6 @@ class Orchestrator:
             "worker_extra_args": extra_args,
             "worker_cwd": str(raw.get("worker_cwd") or ""),
             "history_retention_days": as_float("history_retention_days", 0.0),
-            "fast_reuse_enabled": raw.get("fast_reuse_enabled", True) not in (False, "false", "0", 0),
-            "wechat_prefetch_enabled": raw.get("wechat_prefetch_enabled", True) not in (False, "false", "0", 0),
-            "wechat_prefetch_timeout_seconds": as_float("wechat_prefetch_timeout_seconds", 0.05),
         }
 
     # ── database ─────────────────────────────────────────────────────────
@@ -428,6 +239,7 @@ class Orchestrator:
                     chat_id TEXT NOT NULL,
                     thread_id TEXT,
                     session_key TEXT,
+                    executor TEXT,
                     status TEXT NOT NULL DEFAULT 'open',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -451,6 +263,7 @@ class Orchestrator:
                     chat_id TEXT NOT NULL,
                     message_id TEXT NOT NULL,
                     source_key TEXT NOT NULL,
+                    executor TEXT,
                     url TEXT,
                     text TEXT NOT NULL,
                     title TEXT,
@@ -463,12 +276,12 @@ class Orchestrator:
                     worker_pid INTEGER,
                     result_kind TEXT,
                     summary TEXT,
-                    md_path TEXT,
-                    html_path TEXT,
+                    result_path TEXT,
+                    attachment_path TEXT,
                     error TEXT,
                     dedupe_of INTEGER,
-                    html_state TEXT NOT NULL DEFAULT 'none',
-                    html_error TEXT,
+                    attachment_state TEXT NOT NULL DEFAULT 'none',
+                    attachment_error TEXT,
                     log_path TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
@@ -492,7 +305,7 @@ class Orchestrator:
             )
             for table, columns in {
                 "batches": {
-                    "thread_id": "TEXT", "session_key": "TEXT", "closed_at": "REAL",
+                    "thread_id": "TEXT", "session_key": "TEXT", "executor": "TEXT", "closed_at": "REAL",
                     "progress_card_id": "TEXT", "progress_message_id": "TEXT",
                     "progress_sequence": "INTEGER NOT NULL DEFAULT 0", "progress_revision": "TEXT",
                     "result_card_id": "TEXT", "result_message_id": "TEXT",
@@ -502,13 +315,13 @@ class Orchestrator:
                     "attachments_done": "INTEGER NOT NULL DEFAULT 0",
                 },
                 "tasks": {
-                    "title": "TEXT", "attempts": "INTEGER NOT NULL DEFAULT 0",
+                    "executor": "TEXT", "title": "TEXT", "attempts": "INTEGER NOT NULL DEFAULT 0",
                     "recoveries": "INTEGER NOT NULL DEFAULT 0",
                     "next_attempt_at": "REAL NOT NULL DEFAULT 0", "started_at": "REAL",
                     "finished_at": "REAL", "worker_pid": "INTEGER", "result_kind": "TEXT",
-                    "summary": "TEXT", "md_path": "TEXT", "html_path": "TEXT", "error": "TEXT",
-                    "dedupe_of": "INTEGER", "html_state": "TEXT NOT NULL DEFAULT 'none'",
-                    "html_error": "TEXT", "log_path": "TEXT",
+                    "summary": "TEXT", "result_path": "TEXT", "attachment_path": "TEXT", "error": "TEXT",
+                    "dedupe_of": "INTEGER", "attachment_state": "TEXT NOT NULL DEFAULT 'none'",
+                    "attachment_error": "TEXT", "log_path": "TEXT",
                 },
                 "task_events": {"call_id": "TEXT NOT NULL DEFAULT ''"},
             }.items():
@@ -528,10 +341,26 @@ class Orchestrator:
             except OSError:
                 pass
 
-    def _kill_stale_worker(self, task_id: int, pid: Optional[int]) -> None:
+    def _executor_for_name(self, name: Optional[str]) -> Any:
+        if name:
+            executor = self._registry.get(str(name))
+            if executor is not None:
+                return executor
+        return self._registry.default
+
+    def _executor_for_task(self, task: Mapping[str, Any]) -> Any:
+        return self._executor_for_name(task.get("executor") if isinstance(task, Mapping) else getattr(task, "executor", None))
+
+    def _extract_targets(self, text: str) -> tuple[Any, list[dict[str, str]]]:
+        return self._registry.extract(text)
+
+    def _kill_stale_worker(self, task_id: int, pid: Optional[int], executor_name: str = "") -> None:
         if not pid:
             return
-        marker = f"SCRIBE-MULTITASK:{task_id}"
+        try:
+            marker = self._executor_for_name(executor_name).worker_marker(int(task_id))
+        except Exception:
+            marker = f"{DEFAULT_MARKER_PREFIX}:{task_id}"
         try:
             shown = subprocess.run(
                 ["ps", "-p", str(pid), "-o", "command="],
@@ -554,9 +383,9 @@ class Orchestrator:
         open_batches: list[int] = []
         now = _now()
         with self._connect() as conn:
-            rows = conn.execute("SELECT id, batch_id, attempts, recoveries, worker_pid FROM tasks WHERE status='running'").fetchall()
+            rows = conn.execute("SELECT id, batch_id, attempts, recoveries, worker_pid, executor FROM tasks WHERE status='running'").fetchall()
             for row in rows:
-                self._kill_stale_worker(row["id"], row["worker_pid"])
+                self._kill_stale_worker(row["id"], row["worker_pid"], row["executor"] or "")
                 recoveries = int(row["recoveries"] or 0) + 1
                 if recoveries > int(self.settings["max_retries"]) + 3:
                     conn.execute(
@@ -571,7 +400,7 @@ class Orchestrator:
                         (recoveries, now, row["id"]),
                     )
             # A crash during upload may have happened before or after Feishu accepted it; retry once.
-            conn.execute("UPDATE tasks SET html_state='pending', updated_at=? WHERE html_state='sending'", (now,))
+            conn.execute("UPDATE tasks SET attachment_state='pending', updated_at=? WHERE attachment_state='sending'", (now,))
             # closing batches and older closed batches without a delivered result can finish now.
             conn.execute(
                 "UPDATE batches SET status='open', updated_at=? "
@@ -587,11 +416,6 @@ class Orchestrator:
                 if path.is_file():
                     with suppress(OSError):
                         os.chmod(path, 0o600)
-        except OSError:
-            pass
-        try:
-            self.prefetch_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(self.prefetch_dir, 0o700)
         except OSError:
             pass
         return open_batches
@@ -628,18 +452,9 @@ class Orchestrator:
         except Exception:
             logger.debug("multitask log prune skipped", exc_info=True)
         try:
-            for entry in self.prefetch_dir.iterdir():
-                if not entry.is_dir() or entry.is_symlink():
-                    continue
-                try:
-                    if entry.stat().st_mtime < cutoff:
-                        shutil.rmtree(entry, ignore_errors=True)
-                except OSError:
-                    continue
-        except FileNotFoundError:
-            pass
+            self._registry.prune_all(cutoff, self._runtime_context)
         except Exception:
-            logger.debug("multitask prefetch prune skipped", exc_info=True)
+            logger.debug("task executor prune skipped", exc_info=True)
 
     def _tool_detail(self, tool: str, args: dict[str, Any]) -> str:
         try:
@@ -735,7 +550,7 @@ class Orchestrator:
         self._card_event = asyncio.Event()
         self._card_lock = asyncio.Lock()
         open_batches = await asyncio.to_thread(self._recover_sync)
-        self._card_task = self._spawn(self._card_loop(), "scribe-multitask-cards")
+        self._card_task = self._spawn(self._card_loop(), "feishu-progress-cards")
         for batch_id in open_batches:
             self._schedule_card("progress", batch_id)
             self._schedule_card("result", batch_id) if self._batch_result_pending(batch_id) else None
@@ -842,7 +657,12 @@ class Orchestrator:
         stripped = text.lstrip()
         if not stripped or stripped.startswith(("/", "!")):
             return False
-        return bool(extract_urls(text))
+        try:
+            _executor, targets = self._extract_targets(text)
+        except Exception:
+            logger.warning("task executor target matching failed", exc_info=True)
+            return False
+        return bool(targets)
 
     async def pre_dispatch(self, event: Any, gateway: Any) -> Optional[dict[str, Any]]:
         try:
@@ -875,9 +695,9 @@ class Orchestrator:
             )
             if not result:
                 return None
-            return {"action": "skip", "reason": f"scribe-multitask:batch={result['batch_id']}"}
+            return {"action": "skip", "reason": f"feishu-progress-cards:batch={result['batch_id']}"}
         except Exception:
-            logger.warning("Scribe multitask dispatch failed; falling back to gateway", exc_info=True)
+            logger.warning("progress cards dispatch failed; falling back to gateway", exc_info=True)
             return None
 
     def enqueue_text(
@@ -889,27 +709,22 @@ class Orchestrator:
         thread_id: Optional[str] = None,
         session_key: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        urls = extract_urls(text)
-        if not urls:
+        executor, targets = self._extract_targets(text)
+        if not targets:
             return None
+        executor_name = str(getattr(executor, "name", "default") or "default")
         self._ensure_db()
         now = _now()
-        unique_urls: list[str] = []
-        seen_keys: set[str] = set()
-        for url in urls:
-            key = normalize_source_key(url)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            unique_urls.append(url)
+        unique_urls = [target["url"] for target in targets]
         created: list[int] = []
         duplicate_ids: list[int] = []
         affected_batches: set[int] = set()
         batch_id: Optional[int] = None
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            for url in unique_urls:
-                source_key = normalize_source_key(url)
+            for target in targets:
+                url = target["url"]
+                source_key = target["source_key"]
                 existing_message = conn.execute(
                     "SELECT id, batch_id FROM tasks WHERE chat_id=? AND message_id=? AND source_key=?",
                     (chat_id, message_id, source_key),
@@ -924,9 +739,9 @@ class Orchestrator:
                     ).fetchone()
                     if batch is None:
                         cur = conn.execute(
-                            "INSERT INTO batches(chat_id, thread_id, session_key, status, created_at, updated_at) "
-                            "VALUES(?,?,?,'open',?,?)",
-                            (chat_id, thread_id, session_key, now, now),
+                            "INSERT INTO batches(chat_id, thread_id, session_key, executor, status, created_at, updated_at) "
+                            "VALUES(?,?,?,?,'open',?,?)",
+                            (chat_id, thread_id, session_key, executor_name, now, now),
                         )
                         batch_id = int(cur.lastrowid)
                     else:
@@ -938,9 +753,9 @@ class Orchestrator:
                 ).fetchone()
                 dedupe_of = int(canonical["id"]) if canonical else None
                 cur = conn.execute(
-                    "INSERT INTO tasks(batch_id, chat_id, message_id, source_key, url, text, status, dedupe_of, "
-                    "next_attempt_at, created_at, updated_at) VALUES(?,?,?,?,?,?,'queued',?,0,?,?)",
-                    (batch_id, chat_id, message_id, source_key, url, text, dedupe_of, now, now),
+                    "INSERT INTO tasks(batch_id, chat_id, message_id, source_key, executor, url, text, status, dedupe_of, "
+                    "next_attempt_at, created_at, updated_at) VALUES(?,?,?,?,?,?,?,'queued',?,0,?,?)",
+                    (batch_id, chat_id, message_id, source_key, executor_name, url, text, dedupe_of, now, now),
                 )
                 new_id = int(cur.lastrowid)
                 created.append(new_id)
@@ -962,229 +777,6 @@ class Orchestrator:
         handle = self._finalize_handles.pop(batch_id, None)
         if handle:
             handle.cancel()
-
-    def _skill_script(self, name: str) -> Optional[Path]:
-        bases: list[Path] = []
-        if self.profile_home is not None:
-            bases.append(self.profile_home)
-        if self.profile_name:
-            bases.append(Path.home() / ".hermes" if self.profile_name == "default"
-                         else Path.home() / ".hermes" / "profiles" / self.profile_name)
-        seen: set[str] = set()
-        for base in bases:
-            key = str(base)
-            if key in seen:
-                continue
-            seen.add(key)
-            path = base / "skills" / "note-taking" / "article-archival" / "scripts" / name
-            if path.is_file() and not path.is_symlink():
-                return path
-        return None
-
-    def _hermes_home(self) -> Optional[Path]:
-        if self.profile_home is None:
-            return None
-        if self.profile_home.parent.name == "profiles":
-            return self.profile_home.parent.parent
-        if self.profile_home.name == ".hermes":
-            return self.profile_home
-        return self.profile_home.parent
-
-    def _script_env(self, *, render: bool) -> dict[str, str]:
-        env = os.environ.copy()
-        hermes_home = self._hermes_home()
-        if hermes_home is not None:
-            env.setdefault("HERMES_HOME", str(hermes_home))
-        if render:
-            agent_dir = Path.home() / ".hermes" / "hermes-agent"
-            if agent_dir.is_dir():
-                existing = env.get("PYTHONPATH", "")
-                env["PYTHONPATH"] = str(agent_dir) + (os.pathsep + existing if existing else "")
-        return env
-
-    async def _run_json_script(self, script: Path, args: list[str], *, timeout: float,
-                               env: dict[str, str]) -> Optional[dict[str, Any]]:
-        proc = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, str(script), *args,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-            stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            if proc is not None and proc.returncode is None:
-                with suppress(Exception):
-                    proc.kill()
-                with suppress(Exception):
-                    await proc.wait()
-            logger.debug("Scribe archive script timed out: %s", script.name)
-            return None
-        except asyncio.CancelledError:
-            if proc is not None and proc.returncode is None:
-                with suppress(Exception):
-                    proc.kill()
-                await proc.wait()
-            raise
-        except Exception:
-            logger.debug("Scribe archive script failed to start: %s", script.name, exc_info=True)
-            return None
-        if proc.returncode != 0:
-            logger.debug("Scribe archive script exited %s: %s", proc.returncode, script.name)
-            return None
-        for line in reversed(stdout.decode("utf-8", "replace").splitlines()):
-            text = line.strip()
-            if not text.startswith("{"):
-                continue
-            try:
-                payload = json.loads(text)
-            except Exception:
-                continue
-            if isinstance(payload, dict):
-                return payload
-        return None
-
-    @staticmethod
-    def _archive_note_ok(path: Path) -> bool:
-        if path.is_symlink() or path.suffix.lower() != ".md" or path.name.endswith(".staging.md"):
-            return False
-        roots = [parent for parent in path.parents
-                 if parent.name == "Archive" and parent.parent.name == "knowledge"]
-        if not roots:
-            return False
-        try:
-            relative = path.relative_to(roots[0])
-        except ValueError:
-            return False
-        if len(relative.parts) < 2 or any(part.startswith(".") for part in relative.parts):
-            return False
-        return path.is_file()
-
-    async def _fast_reuse(self, task: dict[str, Any]) -> Optional[dict[str, Any]]:
-        """Deterministically reuse a complete existing archive without starting an LLM worker."""
-        if not self.settings.get("fast_reuse_enabled", True):
-            return None
-        source = str(task.get("url") or "").strip()
-        if not source:
-            return None
-        find_script = self._skill_script(ARCHIVE_SCRIPTS[0])
-        render_script = self._skill_script(ARCHIVE_SCRIPTS[1])
-        if find_script is None or render_script is None:
-            return None
-        found = None
-        find_env = self._script_env(render=False)
-        for candidate in fast_reuse_candidates(source):
-            result = await self._run_json_script(
-                find_script, [candidate], timeout=FAST_REUSE_FIND_TIMEOUT, env=find_env)
-            if not result or int(result.get("unreadable") or 0) != 0:
-                return None
-            if result.get("status") == "found":
-                found = result
-                break
-        if not found:
-            return None
-        matches = found.get("matches")
-        if not isinstance(matches, list) or len(matches) != 1:
-            return None
-        try:
-            md_path = Path(str(matches[0])).expanduser().resolve(strict=True)
-        except (OSError, RuntimeError):
-            return None
-        if not self._archive_note_ok(md_path):
-            return None
-        try:
-            raw = md_path.read_bytes()
-            metadata = fast_reuse_metadata(raw.decode("utf-8-sig"))
-        except (OSError, UnicodeError):
-            return None
-        if metadata is None:
-            return None
-        title, summary = metadata
-        rendered = await self._run_json_script(
-            render_script, [str(md_path)], timeout=FAST_REUSE_RENDER_TIMEOUT, env=self._script_env(render=True))
-        if not rendered or rendered.get("status") != "rendered" or rendered.get("media_probe") != "live_ok":
-            return None
-        if rendered.get("md_sha256") != hashlib.sha256(raw).hexdigest():
-            return None
-        html_value = rendered.get("html")
-        if not isinstance(html_value, str) or not html_value:
-            return None
-        try:
-            html_path = Path(html_value).expanduser().resolve(strict=True)
-            assets_dir = (md_path.parent / "assets" / md_path.stem).resolve(strict=True)
-        except (OSError, RuntimeError):
-            return None
-        if (html_path.is_symlink() or not html_path.is_file()
-                or html_path.suffix.lower() not in (".html", ".htm")
-                or assets_dir not in html_path.parents):
-            return None
-        try:
-            html_bytes = html_path.read_bytes()
-        except OSError:
-            return None
-        if (not html_bytes or rendered.get("html_sha256") != hashlib.sha256(html_bytes).hexdigest()
-                or rendered.get("bytes") != len(html_bytes)):
-            return None
-        return {"status": "reused", "title": title, "summary": summary,
-                "md_path": str(md_path), "html_path": str(html_path), "error": ""}
-
-    @staticmethod
-    def _remove_prefetch_path(path: Path) -> None:
-        try:
-            if path.is_symlink() or path.is_file():
-                path.unlink()
-            elif path.is_dir():
-                shutil.rmtree(path, ignore_errors=True)
-        except OSError:
-            pass
-
-    async def _prefetch_wechat(self, task: dict[str, Any]) -> Optional[dict[str, Any]]:
-        """Deterministically fetch a new WeChat article before the LLM worker.
-
-        Returns None on disabled/non-WeChat/any failure so the original worker prompt
-        path stays unchanged. Never calls a model, Feishu, or writes the Archive.
-        """
-        if not self.settings.get("wechat_prefetch_enabled", True):
-            return None
-        source = str(task.get("url") or "").strip()
-        if not wechat_prefetch.is_wechat_url(source):
-            return None
-        try:
-            self.prefetch_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(self.prefetch_dir, 0o700)
-        except OSError:
-            return None
-        task_id = int(task["id"])
-        attempt = int(task.get("attempts") or 1)
-        workdir = self.prefetch_dir / f"task-{task_id}-attempt-{attempt}"
-        for stale in self.prefetch_dir.glob(f"task-{task_id}-attempt-*"):
-            if stale != workdir:
-                self._remove_prefetch_path(stale)
-        self._remove_prefetch_path(workdir)
-        timeout = float(self.settings.get("wechat_prefetch_timeout_seconds", 8.0))
-        try:
-            result = await asyncio.wait_for(
-                wechat_prefetch.prefetch_wechat_article(source, timeout=timeout, workdir=workdir),
-                timeout=timeout + 2.0,
-            )
-        except asyncio.CancelledError:
-            shutil.rmtree(workdir, ignore_errors=True)
-            raise
-        except asyncio.TimeoutError:
-            shutil.rmtree(workdir, ignore_errors=True)
-            logger.info("Scribe wechat prefetch timed out task=%s", task_id)
-            return {"ok": False, "reason": "timeout"}
-        except Exception:
-            shutil.rmtree(workdir, ignore_errors=True)
-            logger.debug("Scribe wechat prefetch failed task=%s", task_id, exc_info=True)
-            return {"ok": False, "reason": "unexpected_error"}
-        if not result or not result.get("ok"):
-            logger.info("Scribe wechat prefetch fallback task=%s reason=%s",
-                        task_id, (result or {}).get("reason") or "unknown")
-            return {"ok": False, "reason": (result or {}).get("reason") or "unknown"}
-        return result
 
     async def _spawn_worker_subprocess(self, task: sqlite3.Row, prompt: str) -> dict[str, Any]:
         binary = self.settings["worker_bin"] or _find_hermes_bin()
@@ -1343,15 +935,15 @@ class Orchestrator:
                     continue
                 if canonical["status"] in ("done", "reused"):
                     conn.execute(
-                        "UPDATE tasks SET status='reused', result_kind='reused', title=?, summary=?, md_path=?, "
-                        "html_path=?, html_state='duplicate', error=NULL, finished_at=?, updated_at=? WHERE id=?",
-                        (canonical["title"], canonical["summary"], canonical["md_path"], canonical["html_path"],
+                        "UPDATE tasks SET status='reused', result_kind='reused', title=?, summary=?, result_path=?, "
+                        "attachment_path=?, attachment_state='duplicate', error=NULL, finished_at=?, updated_at=? WHERE id=?",
+                        (canonical["title"], canonical["summary"], canonical["result_path"], canonical["attachment_path"],
                          now, now, alias["id"]),
                     )
                 else:
                     conn.execute(
                         "UPDATE tasks SET status='failed', result_kind='failed', title=?, "
-                        "error=?, html_state='none', finished_at=?, updated_at=? WHERE id=?",
+                        "error=?, attachment_state='none', finished_at=?, updated_at=? WHERE id=?",
                         (canonical["title"] or alias["title"],
                          f"同源任务失败：{canonical['error'] or '未知错误'}", now, now, alias["id"]),
                     )
@@ -1373,7 +965,7 @@ class Orchestrator:
         claimed = self._claim_next_queued(slots) if slots > 0 else []
         for task in claimed:
             tid = int(task["id"])
-            worker = self._spawn(self._run_task(task), f"scribe-multitask-task-{tid}")
+            worker = self._spawn(self._run_task(task), f"feishu-progress-cards-task-{tid}")
             self._worker_tasks[tid] = worker
         # Wake again for delayed retries.
         if self._loop is not None:
@@ -1425,7 +1017,7 @@ class Orchestrator:
     def _fire_finalize(self, batch_id: int) -> None:
         self._finalize_handles.pop(batch_id, None)
         if not self._stopping and self._started:
-            self._spawn(self._finalize_batch(batch_id), f"scribe-multitask-finalize-{batch_id}")
+            self._spawn(self._finalize_batch(batch_id), f"feishu-progress-cards-finalize-{batch_id}")
 
     def _write_log(self, task: dict[str, Any], payload: str) -> str:
         try:
@@ -1446,31 +1038,34 @@ class Orchestrator:
         tid = int(task["id"])
         batch_id = int(task["batch_id"])
         try:
-            fast = None
+            executor = self._executor_for_task(task)
+            executor_name = str(getattr(executor, "name", "default") or "default")
+            from .extensions import coerce_outcome
             try:
-                fast = await self._fast_reuse(dict(task))
-            except Exception:
-                logger.debug("Scribe archive fast-reuse precheck failed", exc_info=True)
-            if fast is not None:
-                log_path = self._write_log(task, f"fast-reuse task={tid} status=reused\n")
-                self._complete_task(tid, fast, log_path)
-                logger.info("Scribe task %s reused via archive fast path", tid)
-                return
-            prefetch = None
-            try:
-                prefetch = await self._prefetch_wechat(dict(task))
+                outcome = coerce_outcome(await executor.prepare(dict(task), self._runtime_context))
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.debug("Scribe wechat prefetch precheck failed", exc_info=True)
-                prefetch = {"ok": False, "reason": "unexpected_error"}
-            prompt = build_worker_prompt(dict(task), prefetch=prefetch)
-            if prefetch and prefetch.get("ok"):
-                prefetch_note = f"prefetch=ok task={tid}\n"
-            elif prefetch:
-                prefetch_note = f"prefetch=fallback task={tid} reason={prefetch.get('reason') or 'unknown'}\n"
-            else:
-                prefetch_note = ""
+                logger.debug("task executor %s prepare failed; using base prompt", executor_name, exc_info=True)
+                outcome = None
+            if outcome is None:
+                try:
+                    prompt = executor.build_prompt(dict(task), None)
+                except Exception:
+                    logger.debug("task executor %s prompt failed; using default prompt", executor_name, exc_info=True)
+                    prompt = TaskExecutor().build_prompt(dict(task), None)
+                outcome = coerce_outcome({"prompt": prompt})
+            if outcome.terminal is not None:
+                terminal = coerce_result(outcome.terminal)
+                terminal_log = outcome.terminal_log or f"prepared task={tid} status={terminal.status}\n"
+                log_path = self._write_log(task, terminal_log)
+                self._complete_task(tid, terminal, log_path)
+                logger.info("task %s completed by executor %s without a worker", tid, executor_name)
+                return
+            prompt = outcome.prompt
+            if not prompt:
+                prompt = executor.build_prompt(dict(task), None)
+            log_note = outcome.log_note
             result_awaitable = (self._runner(dict(task), prompt) if self._runner is not None
                                 else self._spawn_worker_subprocess(task, prompt))  # type: ignore[arg-type]
             result = await asyncio.wait_for(result_awaitable, timeout=float(self.settings["worker_timeout_seconds"]))
@@ -1488,13 +1083,13 @@ class Orchestrator:
                     stdout = final_text
             log_path = self._write_log(
                 task,
-                f"task={tid} attempt={task.get('attempts', 1)} exit={code}\n{prefetch_note}\n"
+                f"task={tid} attempt={task.get('attempts', 1)} exit={code}\n{log_note}\n"
                 f"stdout:\n{_log_text(stdout)}\n\nstderr:\n{_log_text(stderr)}\n",
             )
             if code != 0:
                 snippet = line_text(stderr.strip() or stdout.strip() or f"exit {code}", 180)
                 raise RuntimeError(f"worker exit {code}: {snippet}")
-            parsed = parse_worker_output(stdout)
+            parsed = executor.parse_output(stdout)
             self._complete_task(tid, parsed, log_path)
         except asyncio.CancelledError:
             raise
@@ -1509,41 +1104,44 @@ class Orchestrator:
                 self._schedule_card("progress", batch_id)
                 self._pump()
 
-    def _complete_task(self, tid: int, parsed: dict[str, Any], log_path: str) -> None:
+    def _complete_task(self, tid: int, parsed: Any, log_path: str) -> None:
         now = _now()
-        status = parsed["status"]
+        result = coerce_result(parsed)
+        status = result.status
         with self._connect() as conn:
+            row = conn.execute("SELECT executor FROM tasks WHERE id=?", (tid,)).fetchone()
+            executor = self._executor_for_name(row["executor"] if row is not None else None)
             error_text = ""
             if status == "failed":
-                error_text = parsed["error"] or "worker 报告失败"
+                error_text = result.error or "worker 报告失败"
             else:
-                md_path = _clean_path(parsed["md_path"])
-                html_path = _clean_path(parsed["html_path"])
-                if not md_path or not Path(md_path).is_file():
-                    error_text = f"归档结果缺少存在的 Markdown：{md_path or '空'}"
+                result_path = _clean_path(result.result_path)
+                attachment_path = _clean_path(result.attachment_path)
+                if not result_path or not Path(result_path).is_file():
+                    error_text = executor.result_missing_error(result_path)
             if error_text:
                 conn.execute(
                     "UPDATE tasks SET status='failed', result_kind='failed', title=?, summary=?, error=?, "
-                    "html_state='none', log_path=?, finished_at=?, updated_at=? WHERE id=?",
-                    (parsed["title"], parsed["summary"], error_text,
+                    "attachment_state='none', log_path=?, finished_at=?, updated_at=? WHERE id=?",
+                    (result.title, result.summary, error_text,
                      log_path, now, now, tid),
                 )
                 conn.commit()
                 return
-            html_error = None
-            if not html_path:
-                html_state = "failed"
-                html_error = "worker 未提供 HTML 路径"
-            elif not Path(html_path).is_file():
-                html_state = "failed"
-                html_error = f"HTML 文件不存在：{html_path}"
+            attachment_error = None
+            if not attachment_path:
+                attachment_state = "failed"
+                attachment_error = executor.empty_attachment_error()
+            elif not Path(attachment_path).is_file():
+                attachment_state = "failed"
+                attachment_error = executor.missing_attachment_error(attachment_path)
             else:
-                html_state = "pending"
+                attachment_state = "pending"
             conn.execute(
-                "UPDATE tasks SET status=?, result_kind=?, title=?, summary=?, md_path=?, html_path=?, "
-                "error=?, html_state=?, html_error=?, log_path=?, finished_at=?, updated_at=? WHERE id=?",
-                (status, status, parsed["title"] or "（无标题）", parsed["summary"], md_path, html_path,
-                 html_error, html_state, html_error, log_path, now, now, tid),
+                "UPDATE tasks SET status=?, result_kind=?, title=?, summary=?, result_path=?, attachment_path=?, "
+                "error=?, attachment_state=?, attachment_error=?, log_path=?, finished_at=?, updated_at=? WHERE id=?",
+                (status, status, result.title or "（无标题）", result.summary, result_path, attachment_path,
+                 attachment_error, attachment_state, attachment_error, log_path, now, now, tid),
             )
             conn.commit()
         self._resolve_duplicates_sync()
@@ -1564,7 +1162,7 @@ class Orchestrator:
                 )
             else:
                 conn.execute(
-                    "UPDATE tasks SET status='failed', result_kind='failed', error=?, html_state='none', "
+                    "UPDATE tasks SET status='failed', result_kind='failed', error=?, attachment_state='none', "
                     "finished_at=?, updated_at=? WHERE id=?",
                     (error, now, now, tid),
                 )
@@ -1578,15 +1176,6 @@ class Orchestrator:
     def _session_elapsed(self, batch: sqlite3.Row) -> float:
         end = batch["closed_at"] or _now()
         return max(0.0, float(end) - float(batch["created_at"]))
-
-    @staticmethod
-    def _display_path(path: Optional[str]) -> str:
-        if not path:
-            return ""
-        marker = "/knowledge/"
-        if marker in path:
-            return "knowledge/" + path.split(marker, 1)[1]
-        return path
 
     def _snapshot(self, batch_id: int) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
@@ -1615,30 +1204,33 @@ class Orchestrator:
                         "icon": latest_row["icon"], "text": latest_row["text"]} if latest_row else None)
         rows = []
         for index, task in enumerate(tasks, 1):
+            executor = self._executor_for_name(task["executor"])
+            result_path = task["result_path"] or ""
             rows.append({
                 "id": int(task["id"]),
                 "index": index,
                 "status": task["status"],
                 "title": task["title"] or "",
                 "url": task["url"] or "",
-                "path": self._display_path(task["md_path"]),
-                "md_path": task["md_path"] or "",
-                "html_path": task["html_path"] or "",
-                "html_state": task["html_state"],
-                "html_error": task["html_error"] or "",
+                "path": executor.display_path(result_path),
+                "result_path": result_path,
+                "attachment_path": task["attachment_path"] or "",
+                "attachment_state": task["attachment_state"],
+                "attachment_error": task["attachment_error"] or "",
                 "summary": task["summary"] or "",
                 "error": task["error"] or "",
                 "attempts": int(task["attempts"] or 0),
                 "dedupe_of": task["dedupe_of"],
+                "executor": task["executor"] or "",
             })
         attachments = {"total": 0, "sent": 0, "pending": 0, "failed": 0}
         for task in tasks:
-            if task["status"] not in ("done", "reused") or not task["html_path"]:
+            if task["status"] not in ("done", "reused") or not task["attachment_path"]:
                 continue
-            if task["html_state"] in ("duplicate",):
+            if task["attachment_state"] in ("duplicate",):
                 continue
             attachments["total"] += 1
-            state = task["html_state"]
+            state = task["attachment_state"]
             if state == "sent":
                 attachments["sent"] += 1
             elif state == "failed":
@@ -1655,6 +1247,29 @@ class Orchestrator:
             "total_steps": max(event_total, len(events)),
             "attachments": attachments,
         }
+
+    def _batch_executor(self, batch: Optional[sqlite3.Row]) -> Any:
+        if batch is not None:
+            executor = self._registry.get(str(batch["executor"] or ""))
+            if executor is not None:
+                return executor
+            row = None
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT executor FROM tasks WHERE batch_id=? ORDER BY id LIMIT 1", (batch["id"],),
+                    ).fetchone()
+            except Exception:
+                row = None
+            if row is not None:
+                return self._executor_for_name(row["executor"])
+        return self._registry.default
+
+    def _batch_labels(self, batch: Optional[sqlite3.Row]) -> Any:
+        try:
+            return self._batch_executor(batch).card_labels()
+        except Exception:
+            return DEFAULT_LABELS
 
     def _schedule_card(self, kind: str, batch_id: int) -> None:
         if not self._started or self._loop is None or self._card_event is None:
@@ -1686,7 +1301,7 @@ class Orchestrator:
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    logger.warning("Scribe multitask %s card refresh failed for batch %s", kind, batch_id, exc_info=True)
+                    logger.warning("progress cards %s card refresh failed for batch %s", kind, batch_id, exc_info=True)
 
     def _batch_result_pending(self, batch_id: int) -> bool:
         try:
@@ -1801,7 +1416,7 @@ class Orchestrator:
             return
         if batch["result_revision"] == revision:
             return
-        payload = batch_result_card(snapshot, display_name=self.display_name)
+        payload = batch_result_card(snapshot, display_name=self.display_name, labels=self._batch_labels(batch))
         with self._connect() as conn:
             current = conn.execute("SELECT result_sequence FROM batches WHERE id=?", (batch_id,)).fetchone()
             sequence = int(current["result_sequence"] or 0) + 1
@@ -1814,27 +1429,30 @@ class Orchestrator:
                 int(self.settings["card_api_retries"]),
             )
         except Exception:
-            logger.warning("Scribe multitask result card update failed for batch %s", batch_id, exc_info=True)
+            logger.warning("progress cards result card update failed for batch %s", batch_id, exc_info=True)
             return
         with self._connect() as conn:
             conn.execute("UPDATE batches SET result_revision=?, updated_at=? WHERE id=?", (revision, _now(), batch_id))
             conn.commit()
 
-    def _fallback_result_text(self, snapshot: dict[str, Any]) -> str:
+    def _fallback_result_text(self, snapshot: dict[str, Any], labels: Any = DEFAULT_LABELS,
+                              title: Optional[str] = None) -> str:
         counts = {"done": 0, "reused": 0, "failed": 0, "queued": 0, "running": 0}
         for task in snapshot["tasks"]:
             counts[task["status"]] = counts.get(task["status"], 0) + 1
+        heading = title or f"{self.display_name} 结果"
         lines = [
-            f"Scribe 归档结果：共 {snapshot['total']} 项，完成 {counts['done']}，复用旧档 {counts['reused']}，失败 {counts['failed']}。"
+            f"{heading}：共 {snapshot['total']} 项，完成 {counts['done']}，{labels.plain_label('reused')} {counts['reused']}，"
+            f"{labels.plain_label('failed')} {counts['failed']}。"
         ]
         show_index = len(snapshot["tasks"]) > 1
         for task in snapshot["tasks"]:
-            label = {"done": "已完成", "reused": "复用旧档", "failed": "失败"}.get(task["status"], task["status"])
-            title = task["title"] or task["url"] or "（无标题）"
-            line = f"{task['index']}. [{label}] {title}" if show_index else f"[{label}] {title}"
+            label = labels.plain_label(task["status"])
+            title_text = task["title"] or task["url"] or "（无标题）"
+            line = f"{task['index']}. [{label}] {title_text}" if show_index else f"[{label}] {title_text}"
             if task["status"] == "failed":
                 line += f" — {task['error'] or '未知错误'}"
-            elif task["md_path"]:
+            elif task["result_path"]:
                 line += f" — {task['path']}"
             lines.append(line)
         return "\n".join(lines)
@@ -1864,10 +1482,10 @@ class Orchestrator:
             try:
                 await self._refresh_progress(batch_id)
             except Exception:
-                logger.warning("Scribe multitask final progress card failed for batch %s", batch_id, exc_info=True)
+                logger.warning("progress cards final progress card failed for batch %s", batch_id, exc_info=True)
             # 2. Single aggregated result card (idempotent message send).
             await self._send_result_card(batch_id)
-            # 3. HTML attachments: one per unique completed/reused archive.
+            # 3. Attachments: one per unique completed/reused task.
             await self._deliver_attachments(batch_id)
             # 4. Refresh result card with final attachment states.
             await self._refresh_result_card(batch_id)
@@ -1889,11 +1507,11 @@ class Orchestrator:
                         )
                     conn.commit()
             except Exception:
-                logger.debug("Scribe multitask finalize status update failed", exc_info=True)
+                logger.debug("progress cards finalize status update failed", exc_info=True)
             if sent:
-                logger.info("Scribe multitask batch %s finalized", batch_id)
+                logger.info("progress cards batch %s finalized", batch_id)
             else:
-                logger.warning("Scribe multitask batch %s result was not delivered; keeping closing for retry", batch_id)
+                logger.warning("progress cards batch %s result was not delivered; keeping closing for retry", batch_id)
 
     async def _send_result_card(self, batch_id: int) -> None:
         snapshot = self._snapshot(batch_id)
@@ -1903,7 +1521,7 @@ class Orchestrator:
             batch = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
         if batch is None or batch["result_message_id"]:
             return
-        payload = batch_result_card(snapshot, display_name=self.display_name)
+        payload = batch_result_card(snapshot, display_name=self.display_name, labels=self._batch_labels(batch))
         card_id = batch["result_card_id"]
         try:
             if not card_id:
@@ -1932,8 +1550,14 @@ class Orchestrator:
                 )
                 conn.commit()
         except Exception:
-            logger.warning("Scribe multitask result card unavailable; using text fallback for batch %s", batch_id, exc_info=True)
-            text = self._fallback_result_text(snapshot)
+            logger.warning("progress cards result card unavailable; using text fallback for batch %s", batch_id, exc_info=True)
+            executor = self._batch_executor(batch)
+            try:
+                labels = executor.card_labels()
+                heading = executor.fallback_title(self.display_name)
+            except Exception:
+                labels, heading = DEFAULT_LABELS, f"{self.display_name} 结果"
+            text = self._fallback_result_text(snapshot, labels=labels, title=heading)
             try:
                 result = await self._retry_call(
                     "send fallback result text",
@@ -1942,7 +1566,7 @@ class Orchestrator:
                     validator=lambda r: bool(getattr(r, "success", False)),
                 )
             except Exception:
-                logger.error("Scribe multitask fallback result delivery failed for batch %s", batch_id, exc_info=True)
+                logger.error("progress cards fallback result delivery failed for batch %s", batch_id, exc_info=True)
                 return
             with self._connect() as conn:
                 conn.execute(
@@ -1957,28 +1581,29 @@ class Orchestrator:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM tasks WHERE batch_id=? AND status IN ('done','reused') "
-                "AND html_state='pending' AND html_path IS NOT NULL AND html_path != '' ORDER BY id",
+                "AND attachment_state='pending' AND attachment_path IS NOT NULL AND attachment_path != '' ORDER BY id",
                 (batch_id,),
             ).fetchall()
             batch = conn.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
         attempts = 1 + int(self.settings["attachment_retries"])
         for task in rows:
             tid = int(task["id"])
-            if not Path(task["html_path"]).is_file():
+            task_executor = self._executor_for_task(task)
+            if not Path(task["attachment_path"]).is_file():
                 with self._connect() as conn:
                     conn.execute(
-                        "UPDATE tasks SET html_state='failed', html_error=?, updated_at=? WHERE id=?",
-                        ("HTML 文件不存在", _now(), tid),
+                        "UPDATE tasks SET attachment_state='failed', attachment_error=?, updated_at=? WHERE id=?",
+                        (task_executor.attachment_gone_error(), _now(), tid),
                     )
                     conn.commit()
                 continue
             with self._connect() as conn:
-                conn.execute("UPDATE tasks SET html_state='sending', updated_at=? WHERE id=?", (_now(), tid))
+                conn.execute("UPDATE tasks SET attachment_state='sending', updated_at=? WHERE id=?", (_now(), tid))
                 conn.commit()
             try:
                 result = await self._retry_call(
                     f"send attachment task {tid}",
-                    lambda path=task["html_path"], chat_id=batch["chat_id"]: self._transport.mt_send_document(
+                    lambda path=task["attachment_path"], chat_id=batch["chat_id"]: self._transport.mt_send_document(
                         chat_id, path, metadata=self._card_metadata(batch),
                     ),
                     attempts,
@@ -1986,14 +1611,14 @@ class Orchestrator:
                 )
                 with self._connect() as conn:
                     conn.execute(
-                        "UPDATE tasks SET html_state='sent', html_error=NULL, updated_at=? WHERE id=?",
+                        "UPDATE tasks SET attachment_state='sent', attachment_error=NULL, updated_at=? WHERE id=?",
                         (_now(), tid),
                     )
                     conn.commit()
             except Exception as exc:
                 with self._connect() as conn:
                     conn.execute(
-                        "UPDATE tasks SET html_state='failed', html_error=?, updated_at=? WHERE id=?",
+                        "UPDATE tasks SET attachment_state='failed', attachment_error=?, updated_at=? WHERE id=?",
                         (line_text(str(exc), 180), _now(), tid),
                     )
                     conn.commit()
@@ -2002,8 +1627,16 @@ class Orchestrator:
             conn.commit()
 
 
-# Re-export for tests and integrations that want to inspect prompt format.
+# Convenience wrappers for the built-in default executor prompt/result format.
+def build_worker_prompt(task: Mapping[str, Any], prepared: Any = None) -> str:
+    return TaskExecutor().build_prompt(task, prepared)
+
+
+def parse_worker_output(stdout: str) -> TaskResult:
+    return TaskExecutor().parse_output(stdout)
+
+
 __all__ = [
     "Orchestrator", "DEFAULT_SETTINGS", "build_worker_prompt", "parse_worker_output",
-    "extract_urls", "normalize_source_key", "stable_uuid", "wechat_prefetch",
+    "extract_urls", "normalize_source_key", "stable_uuid",
 ]

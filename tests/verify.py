@@ -12,7 +12,7 @@ from types import SimpleNamespace
 FIXTURE_TITLE = "Example Agent"
 
 
-async def exercise():
+async def exercise(extension_ids=()):
     from agent.inline_tool_executors import emit_on_tool_start
     from agent.plugin_stream_hooks import shutdown_plugin_stream_hook_dispatcher
     from agent.stream_delivery import StreamDeliveryMixin
@@ -26,8 +26,16 @@ async def exercise():
     discover_plugins()
     assert "lark_oapi.api.cardkit.v1" not in sys.modules, "cardkit must stay lazy during plugin registration"
     entry = platform_registry.get("feishu")
-    assert entry.plugin_name == "scribe-feishu-cards", entry
+    assert entry.plugin_name == "feishu-progress-cards", entry
     assert registry.get_entry("feishu_doc_read") is not None
+    from hermes_cli.plugins import get_plugin_manager
+    manager = get_plugin_manager()
+    for extension_id in extension_ids:
+        loaded = manager._plugins.get(extension_id)
+        assert loaded is not None and loaded.enabled, (extension_id, loaded)
+    if extension_ids:
+        assert getattr(manager, "_feishu_progress_cards_registry", None) is not None
+        print("PASS: " + ", ".join(extension_ids) + " loaded alongside the core plugin")
     adapter = entry.adapter_factory(PlatformConfig(enabled=True))
     adapter_module = sys.modules[type(adapter).__module__]
     transport = []
@@ -98,7 +106,7 @@ async def exercise():
     async def produces_reply(event):
         tokens = set_session_vars(
             platform="feishu", chat_id=event.source.chat_id, message_id=event.message_id,
-            chat_type="dm", profile="scribe",
+            chat_type="dm", profile="fixture",
         )
         try:
             # The prose hook has its own worker and may arrive after the matching tool start.
@@ -107,7 +115,7 @@ async def exercise():
                 "search_files": {"pattern": "README.md", "path": "workspace/docs"},
                 "browser_exec": {"code": 'page = "https://member:fixture-password@example.com/start?mid=1&token=fixture-token#private"\nnew_tab(page)'},
                 "terminal": {"command": "printf head\nprintf omit-middle\nwc -l result.md"},
-                "skill_view": {"name": "article-archival"},
+                "skill_view": {"name": "demo-skill"},
                 "read_file": {"path": "workspace/article.md"},
             }
             for tool, arguments in examples.items():
@@ -116,7 +124,7 @@ async def exercise():
                 if tool == "terminal":
                     await asyncio.sleep(0.95)
             emit_on_tool_start(FixtureAgent(), function_name="write_file",
-                               function_args={"path": str(Path.home() / "demo/归档.md"), "content": "fixture-file-body"},
+                               function_args={"path": str(Path.home() / "demo/result.md"), "content": "fixture-file-body"},
                                effective_task_id="fixture", tool_call_id="write-1")
             FixtureAgent()._emit_interim_assistant_message({"content": "开始处理"})
             FixtureAgent()._emit_interim_assistant_message({"content": "先定位文章"})
@@ -128,7 +136,7 @@ async def exercise():
             await asyncio.sleep(0.2)
         finally:
             clear_session_vars(tokens)
-        return "已经归档。"
+        return "已经处理。"
 
     adapter.set_message_handler(produces_reply)
     # Offline test skips connect(); warm cardkit here before the timed progress-update fixture.
@@ -145,13 +153,13 @@ async def exercise():
     assert not [r for r in hook_results if isinstance(r, dict)], hook_results
     print("PASS: pre_gateway_dispatch hook registered and fails open for non-link messages")
     await adapter._process_message_in_task(
-        MessageEvent(text="归档这篇文章", source=source, message_id="incoming-1"), "smoke-session")
+        MessageEvent(text="处理这篇文章", source=source, message_id="incoming-1"), "smoke-session")
 
     sends = [item for item in transport if item[0] == "send_message"]
     assert len(sends) == 2 and all(item[1] == "interactive" for item in sends), transport
     assert all(item[3] is None and "reply_to_message_id" not in item[4] for item in sends)
     assert sends[0][2] == {"type": "card", "data": {"card_id": "entity-1"}}
-    assert sends[1][2]["body"]["elements"][0]["content"] == "已经归档。"
+    assert sends[1][2]["body"]["elements"][0]["content"] == "已经处理。"
     result_header = sends[1][2]["header"]
     assert result_header == {"title": {"tag": "plain_text", "content": FIXTURE_TITLE}}
     assert "template" not in result_header and "text_tag_list" not in result_header
@@ -161,7 +169,7 @@ async def exercise():
     assert header == {"title": {"tag": "plain_text", "content": FIXTURE_TITLE}, "template": "wathet",
                       "text_tag_list": [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "执行中"}, "color": "wathet"}]}
     assert card["config"]["summary"]["content"] == f"{FIXTURE_TITLE} · 执行中"
-    assert sends[1][2]["config"]["summary"]["content"] == f"{FIXTURE_TITLE} · 已经归档。"
+    assert sends[1][2]["config"]["summary"]["content"] == f"{FIXTURE_TITLE} · 已经处理。"
     detail_elements = details["columns"][0]["elements"]
     assert [item["element_id"] for item in detail_elements] == ["elapsed", "latest", "history_panel"]
     elapsed = detail_elements[0]
@@ -188,7 +196,7 @@ async def exercise():
     updates_text = json.dumps(updates + [replaced], ensure_ascii=False)
     for detail in ("操作浏览器 → https://example.com/start?mid=1", "操作浏览器 → https://example.com/final?page=7",
                    "搜索网页 → Feishu CardKit", "搜索文件 → README.md · workspace/docs", "运行终端 → printf head … wc -l result.md",
-                   "读取技能 → article-archival", "读取 → workspace/article.md", "/demo/归档.md"):
+                   "读取技能 → demo-skill", "读取 → workspace/article.md", "/demo/result.md"):
         assert detail in updates_text, detail
     for undisplayed in ("fixture-password", "fixture-token", "fixture-session", "fixture-file-body", "fixture-stdout",
                         str(Path.home())):
@@ -229,7 +237,7 @@ async def exercise():
     assert transport[0][3:] == ("topic-anchor", {"thread_id": "smoke-thread"})
 
     async def quick_reply(_event):
-        return "已经归档。"
+        return "已经处理。"
 
     adapter.set_message_handler(quick_reply)
     for failure, label in (("timeout", "结果待确认"), ("all_rejected", "未完成"), ("card_rejected", "已完成")):
@@ -258,7 +266,7 @@ async def exercise():
     transport.clear()
     adapter.set_message_handler(quick_reply)
     await adapter._process_message_in_task(
-        MessageEvent(text="归档 https://x.com/a/status/1 和 https://x.com/b/status/2",
+        MessageEvent(text="处理 https://x.com/a/status/1 和 https://x.com/b/status/2",
                      source=source, message_id="early-link-1"), "smoke-session")
     assert not [item for item in transport if item[0] in {"create_entity", "replace_entity"}], transport
     assert not [item for item in transport if item[0] == "send_message" and item[1] == "interactive"], transport
@@ -267,7 +275,7 @@ async def exercise():
     transport.clear()
     reject_cardkit = True
     await adapter._process_message_in_task(
-        MessageEvent(text="再归档一篇", source=source, message_id="incoming-2"), "smoke-session")
+        MessageEvent(text="再处理一篇", source=source, message_id="incoming-2"), "smoke-session")
     sends = [item for item in transport if item[0] == "send_message"]
     assert len(sends) == 1 and sends[0][1] in {"text", "post"}, transport
     print("PASS: a CardKit refusal leaves the regular Feishu final delivery working")
@@ -281,7 +289,7 @@ async def exercise():
     async def reloaded_reply(event):
         tokens = set_session_vars(
             platform="feishu", chat_id=event.source.chat_id, message_id=event.message_id,
-            chat_type="dm", profile="scribe",
+            chat_type="dm", profile="fixture",
         )
         try:
             invoke_hook("on_tool_start", tool_name="terminal", tool_call_id="reload-1",
@@ -296,7 +304,7 @@ async def exercise():
         return "重载测试完成。"
 
     discover_plugins(force=True)
-    assert platform_registry.get("feishu").plugin_name == "scribe-feishu-cards"
+    assert platform_registry.get("feishu").plugin_name == "feishu-progress-cards"
     adapter.set_message_handler(reloaded_reply)
     await adapter._process_message_in_task(
         MessageEvent(text="重载后测试", source=source, message_id="after-reload"), "reload-session")
@@ -336,19 +344,33 @@ async def exercise():
     print("PASS: disabling the extension restores the official Feishu adapter")
 
 
-def main():
-    checkout, official_plugin = map(Path, sys.argv[1:3])
-    sys.path.insert(0, str(checkout.resolve()))
+def _plugin_manifest_name(plugin_dir: Path) -> str:
+    for line in (plugin_dir / "plugin.yaml").read_text(encoding="utf-8").splitlines():
+        if line.startswith("name:"):
+            return line.split(":", 1)[1].strip()
+    raise RuntimeError(f"plugin.yaml has no name: {plugin_dir}")
+
+
+def _run_profile(checkout: Path, official_plugin: Path, extensions: list[Path], label: str) -> None:
+    import shutil
+    import tempfile
+
     plugin = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryDirectory(prefix="scribe-feishu-cards-") as folder:
+    with tempfile.TemporaryDirectory(prefix="feishu-progress-cards-") as folder:
         home = Path(folder)
-        installed = home / "plugins" / "scribe-feishu-cards"
+        installed = home / "plugins" / "feishu-progress-cards"
         ignore = shutil.ignore_patterns(".git", ".pytest_cache", "__pycache__")
         shutil.copytree(official_plugin, home / "plugins" / "feishu", ignore=ignore)
         shutil.copytree(plugin, installed, ignore=ignore)
+        extension_ids = []
+        for extension in extensions:
+            extension_id = _plugin_manifest_name(extension)
+            extension_ids.append(extension_id)
+            shutil.copytree(extension, home / "plugins" / extension_id, ignore=ignore)
+        enabled = ", ".join(["feishu", "feishu-progress-cards", *extension_ids])
         (home / "config.yaml").write_text(
-            "plugins:\n  enabled: [feishu, scribe-feishu-cards]\n  entries:\n"
-            "    scribe-feishu-cards:\n      settings:\n"
+            f"plugins:\n  enabled: [{enabled}]\n  entries:\n"
+            "    feishu-progress-cards:\n      settings:\n"
             f"        display_name: {FIXTURE_TITLE}\n")
         os.environ["HERMES_HOME"] = folder
         os.environ.setdefault("HERMES_DISABLE_LAZY_INSTALLS", "1")
@@ -358,8 +380,36 @@ def main():
         report = validate_plugin_dir(installed)
         assert report.ok, report.failures
         assert not any("but register() did not register" in warning for warning in report.warnings), report.warnings
-        print("PASS: clean catalog probe validates the declared hooks without the official adapter")
-        asyncio.run(exercise())
+        print(f"PASS [{label}]: clean catalog probe validates core hooks without the official adapter")
+        for extension in extensions:
+            ext_report = validate_plugin_dir(extension)
+            assert ext_report.ok, (extension, ext_report.failures)
+            assert not any("but register() did not register" in warning for warning in ext_report.warnings), ext_report.warnings
+            print(f"PASS [{label}]: catalog probe validates extension {extension.name}")
+        asyncio.run(exercise(extension_ids))
+
+
+def main():
+    import subprocess
+    if len(sys.argv) >= 2 and sys.argv[1] == "--run-profile":
+        checkout = Path(sys.argv[2]).resolve()
+        official_plugin = Path(sys.argv[3]).resolve()
+        label = sys.argv[4]
+        extensions = [Path(arg).resolve() for arg in sys.argv[5:]]
+        sys.path.insert(0, str(checkout))
+        _run_profile(checkout, official_plugin, extensions, label)
+        return
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: verify.py <hermes_checkout> <official_feishu_plugin> [extension_plugin ...]")
+    checkout, official_plugin = Path(sys.argv[1]), Path(sys.argv[2])
+    extensions = [Path(arg) for arg in sys.argv[3:]]
+    cases = [("core", [])]
+    if extensions:
+        cases.append(("core+extension", extensions))
+    for label, ext in cases:
+        command = [sys.executable, str(Path(__file__).resolve()), "--run-profile",
+                   str(checkout), str(official_plugin), label, *[str(item) for item in ext]]
+        subprocess.run(command, check=True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+name: sample-task-executor
+label: Sample Task Executor
+version: 0.1.0
+requires_hermes: ">=1.1.0"
+description: Example extension plugin that registers a sample task executor with feishu-progress-cards. Handles sample:<name> tokens, demonstrates short-circuit cached results, custom prompts, output parsing, labels and pruning.
+requires_plugins:
+  - feishu-progress-cards

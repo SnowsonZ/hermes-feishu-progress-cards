@@ -1,4 +1,4 @@
-"""Offline tests for Scribe multi-task batching, aggregated cards and recovery.
+"""Offline tests for multi-task batching, aggregated cards, recovery and extensions.
 
 Run with: python3 tests/test_multitask.py
 Uses only stdlib + the plugin's own modules; Feishu is a local fake transport.
@@ -16,10 +16,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from support import (
-    FakeGateway, FakeTransport, Orchestrator, _query, bound_orchestrator, cards, fetch_batch,
-    fetch_tasks, install_fast_reuse_scripts, make_archive, make_event, make_files, make_orchestrator,
-    multitask, prepare_fake_hermes, success_output, success_runner, tempdir, wait_closed, wait_until,
-    write_fast_reuse_cfg,
+    DISPLAY_NAME, FakeGateway, FakeTransport, Orchestrator, _query, bound_orchestrator, cards,
+    extensions, fetch_batch, fetch_tasks, make_event, make_files, make_orchestrator, multitask,
+    prepare_fake_hermes, success_output, success_runner, tempdir, wait_closed, wait_until,
 )
 
 ALL_URLS = [
@@ -37,10 +36,10 @@ async def test_helpers():
     assert multitask.normalize_source_key("https://x.com/a/status/1?s=20") == "x:a:1"
     assert multitask.normalize_source_key("https://www.x.com/a/status/1?foo=bar") == "x:a:1"
     assert multitask.normalize_source_key("https://www.example.com/p/?utm_source=x&id=2#frag") == "https://example.com/p?id=2"
-    prompt = multitask.build_worker_prompt({"id": 42, "url": "https://x.com/a/status/1", "text": "归档这个"})
-    assert "SCRIBE-MULTITASK:42" in prompt and "https://x.com/a/status/1" in prompt
+    prompt = multitask.build_worker_prompt({"id": 42, "url": "https://x.com/a/status/1", "text": "处理这个"})
+    assert "FEISHU-MULTITASK:42" in prompt and "https://x.com/a/status/1" in prompt
     parsed = multitask.parse_worker_output(success_output("done", "标题", "/tmp/a.md", "/tmp/a.html"))
-    assert parsed["status"] == "done" and parsed["title"] == "标题"
+    assert parsed.status == "done" and parsed.title == "标题"
     print("PASS: url extraction/normalization, worker prompt and result parsing")
 
 
@@ -66,7 +65,7 @@ async def test_concurrent_batch_and_cards():
         gateway = FakeGateway()
         batch_ids = set()
         for index, url in enumerate(ALL_URLS):
-            hook = await orch.pre_dispatch(make_event(f"归档 {url}", message_id=f"m-{index}"), gateway)
+            hook = await orch.pre_dispatch(make_event(f"处理 {url}", message_id=f"m-{index}"), gateway)
             assert hook and hook["action"] == "skip", hook
             with sqlite3.connect(orch.db_path) as conn:
                 batch_ids.add(conn.execute("SELECT batch_id FROM tasks WHERE message_id=?", (f"m-{index}",)).fetchone()[0])
@@ -114,7 +113,7 @@ async def test_concurrent_batch_and_cards():
             assert lifecycle_text not in fp_text, lifecycle_text
         result_payload = transport.latest_payload(result_card)
         text = json.dumps(result_payload, ensure_ascii=False)
-        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME}}
         assert "text_tag_list" not in result_payload["header"] and "template" not in result_payload["header"]
         assert "共 5 项" not in text and "HTML 附件：" not in text and "已完成 5 项" not in text
         for i in range(1, 6):
@@ -129,7 +128,7 @@ async def test_concurrent_batch_and_cards():
         assert batch["result_sent"] == 1 and batch["attachments_done"] == 1
         tasks = await fetch_tasks(orch, batch_id)
         assert [t["status"] for t in tasks] == ["done"] * 5
-        assert [t["html_state"] for t in tasks] == ["sent"] * 5
+        assert [t["attachment_state"] for t in tasks] == ["sent"] * 5
         await orch.stop()
     print("PASS: 5 concurrent links -> one batch, bounded parallel workers, one progress + one result card")
 
@@ -142,10 +141,10 @@ async def test_mixed_multi_target_single_message():
 
         # Adjacent Chinese prose without spaces, newlines, Chinese/ASCII punctuation, duplicates.
         text = (
-            f"帮我归档这五篇：1、{ALL_URLS[0]}，2）{ALL_URLS[1]}"
+            f"帮我处理这五篇：1、{ALL_URLS[0]}，2）{ALL_URLS[1]}"
             f"\n3 重点读 {ALL_URLS[2]}；4){ALL_URLS[3]}，5、{ALL_URLS[4]}。"
             "重复别名：https://twitter.com/real3720/status/2137171320094003424?utm_source=test"
-            "相邻无空格：归档https://example.com/path/one和https://example.com/path/two请处理"
+            "相邻无空格：处理https://example.com/path/one和https://example.com/path/two请处理"
         )
         extracted = multitask.extract_urls(text)
         assert len(extracted) == 8, extracted
@@ -162,7 +161,7 @@ async def test_mixed_multi_target_single_message():
         assert len({t["batch_id"] for t in tasks}) == 1
         assert len({t["url"] for t in tasks}) == 7
         for url, prompt in prompts.items():
-            assert prompt.startswith("SCRIBE-MULTITASK:") or url not in prompts or True
+            assert prompt.startswith("FEISHU-MULTITASK:")
         await wait_closed(orch, 1)
         for task in await fetch_tasks(orch, 1):
             prompt = prompts[task["url"]]
@@ -215,9 +214,9 @@ async def test_insert_while_running_and_grace_boundary():
 
         orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1)
         gateway = FakeGateway()
-        await orch.pre_dispatch(make_event("归档 https://example.com/slow-1", message_id="m-1"), gateway)
+        await orch.pre_dispatch(make_event("处理 https://example.com/slow-1", message_id="m-1"), gateway)
         await wait_until(lambda: len(order) == 1)
-        # Insert two new archive requests while task 1 is still running; they must queue in the same batch.
+        # Insert two new processing requests while task 1 is still running; they must queue in the same batch.
         r2 = await orch.pre_dispatch(make_event("追加 https://example.com/new-2", message_id="m-2"), gateway)
         r3 = await orch.pre_dispatch(make_event("再加 https://example.com/new-3 https://example.com/new-4", message_id="m-3"), gateway)
         assert r2["action"] == "skip" and r3["action"] == "skip"
@@ -373,13 +372,13 @@ async def test_progress_count_semantics_and_live_updates():
         {"index": 4, "status": "failed", "title": "c", "error": "e"},
         {"index": 5, "status": "queued", "url": "https://example.com/5"},
     ]
-    card = cards.batch_progress_card({**base, "tasks": tasks}, display_name="Scribe")
+    card = cards.batch_progress_card({**base, "tasks": tasks}, display_name=DISPLAY_NAME)
     assert _progress_count_from_card(card) == "2/5"
     assert card["header"]["text_tag_list"][0]["text"]["content"] == "执行中"
     tasks_failed = [{"index": 1, "status": "done", "title": "a"}, {"index": 2, "status": "reused", "title": "b"},
                     {"index": 3, "status": "failed", "title": "c", "error": "e"},
                     {"index": 4, "status": "done", "title": "d"}, {"index": 5, "status": "failed", "title": "e", "error": "e"}]
-    failed_card = cards.batch_progress_card({**base, "tasks": tasks_failed}, display_name="Scribe")
+    failed_card = cards.batch_progress_card({**base, "tasks": tasks_failed}, display_name=DISPLAY_NAME)
     assert _progress_count_from_card(failed_card) == "3/5"  # done+reused=3, failures excluded
     assert failed_card["header"]["text_tag_list"][0]["text"]["content"] == "未完成"
     assert failed_card["header"]["template"] == "red"
@@ -396,7 +395,7 @@ async def test_progress_count_semantics_and_live_updates():
         orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=3, max_retries=0)
         gw = FakeGateway()
         for i, url in enumerate(["https://example.com/slow-ok", "https://example.com/fail", "https://example.com/ok"]):
-            await orch.pre_dispatch(make_event(f"归档 {url}", message_id=f"pc-{i}"), gw)
+            await orch.pre_dispatch(make_event(f"处理 {url}", message_id=f"pc-{i}"), gw)
         await wait_closed(orch, 1)
         await wait_until(lambda: len(transport.sent_documents) == 2)
         assert len(transport.create_calls) == 2
@@ -429,8 +428,8 @@ async def test_worker_stream_json_tool_steps():
         transport = FakeTransport()
         orch, transport = await bound_orchestrator(
             tmp, transport=transport, max_parallel=1,
-            worker_bin=str(script), worker_profile="scribe", worker_timeout_seconds=5.0)
-        await orch.pre_dispatch(make_event("归档 https://example.com/source-article", message_id="m-stream"), FakeGateway())
+            worker_bin=str(script), worker_profile="demo", worker_timeout_seconds=5.0)
+        await orch.pre_dispatch(make_event("处理 https://example.com/source-article", message_id="m-stream"), FakeGateway())
 
         def body_of(payload):
             return payload["body"]["elements"][0]["columns"][0]["elements"]
@@ -456,7 +455,7 @@ async def test_worker_stream_json_tool_steps():
                         continue
                     txt = json.dumps(hist, ensure_ascii=False)
                     cur = latest_row_of(payload)
-                    if ("读取技能 → article-archival" in txt and "读取 → /tmp/article.md" in txt
+                    if ("读取技能 → demo-skill" in txt and "读取 → /tmp/article.md" in txt
                             and "读取 → /tmp/article.md · 运行中" in cur.get("content", "")
                             and cur.get("icon", {}).get("token") == "doc_outlined"):
                         return True
@@ -489,11 +488,11 @@ async def test_worker_stream_json_tool_steps():
         assert len(rows) == 7, rows
         contents = [r.get("content", "") for r in rows]
         icons = [r.get("icon", {}).get("token") for r in rows]
-        assert "读取技能 → article-archival · 完成" in contents and "wiki-book_outlined" in icons
+        assert "读取技能 → demo-skill · 完成" in contents and "wiki-book_outlined" in icons
         assert "读取 → /tmp/article.md · 完成" in contents and "doc_outlined" in icons
         assert any("读取网页 → https://example.com/a?q=hello · 完成" in c for c in contents)
         assert "web-card_outlined" in icons
-        assert any("写入 → " in c and "归档.md · 完成" in c for c in contents)
+        assert any("写入 → " in c and "result.md · 完成" in c for c in contents)
         assert "edit_outlined" in icons
         assert any(c.startswith("运行终端") and c.endswith("· 完成") for c in contents)
         assert "codeblock_outlined" in icons
@@ -502,10 +501,10 @@ async def test_worker_stream_json_tool_steps():
         assert any("搜索文件 → " in c and ".md" in c and c.endswith("· 失败") for c in contents)
         assert "doc-search_outlined" in icons
         # Only actual tool operations: no queue/task lifecycle text in the card.
-        lifecycle = ("任务 #", "已排队", "开始处理", "已完成：", "复用旧档", "将重试", "进程恢复", "同源复用", "未完成：")
+        lifecycle = ("任务 #", "已排队", "开始处理", "已完成：", "复用结果", "将重试", "进程恢复", "同源复用", "未完成：")
         for phrase in lifecycle:
             assert phrase not in final_text, phrase
-        assert "归档 https://example.com/source-article" not in final_text
+        assert "处理 https://example.com/source-article" not in final_text
         conn = sqlite3.connect(orch.db_path)
         kinds = conn.execute("SELECT kind, COUNT(*) FROM task_events GROUP BY kind").fetchall()
         conn.close()
@@ -538,7 +537,7 @@ async def test_default_parallel_six():
         assert orch.settings["max_parallel"] == 6, orch.settings  # code default
         gateway = FakeGateway()
         for i in range(8):
-            await orch.pre_dispatch(make_event(f"归档 https://example.com/p6-{i}", message_id=f"m6-{i}"), gateway)
+            await orch.pre_dispatch(make_event(f"处理 https://example.com/p6-{i}", message_id=f"m6-{i}"), gateway)
         await wait_closed(orch, 1, timeout=8)
         await wait_until(lambda: len(transport.sent_documents) == 8)
         assert max_active == 6, max_active
@@ -560,7 +559,7 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
              "path": "", "error": ""},
             {"index": 2, "status": "queued", "title": "", "url": "https://x.com/satyanadella/status/2137211713187713495?WB=x",
              "path": "", "error": ""},
-            {"index": 3, "status": "done", "title": "已完成文章", "url": "https://example.com/done", "path": "knowledge/Archive/2026-12-28/done.md",
+            {"index": 3, "status": "done", "title": "已完成文章", "url": "https://example.com/done", "path": "/data/out/done.md",
              "error": ""},
             {"index": 4, "status": "failed", "title": "", "url": "https://example.com/failed-only",
              "path": "", "error": "worker exit 2"},
@@ -568,8 +567,8 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
         "steps": [{"kind": "progress", "text": f"事件 {i}"} for i in range(1, 46)],
         "total_steps": 45,
     }
-    card = cards.batch_progress_card(snapshot, display_name="Scribe")
-    assert card["header"] == cards.native_header("running", "Scribe")
+    card = cards.batch_progress_card(snapshot, display_name=DISPLAY_NAME)
+    assert card["header"] == cards.native_header("running", DISPLAY_NAME)
     assert card["header"]["text_tag_list"][0]["text"]["content"] == "执行中"
     body = card["body"]["elements"][0]["columns"][0]["elements"]
     assert [e.get("element_id") for e in body] == ["summary", "latest", "history_panel"]
@@ -594,7 +593,7 @@ async def test_batch_progress_card_shape_url_dedupe_and_bounds():
                       "element_id\": \"tasks", "排队中", "处理中"):
         assert forbidden not in card_text, forbidden
 
-    result_card = cards.batch_result_card(snapshot, display_name="Scribe")
+    result_card = cards.batch_result_card(snapshot, display_name=DISPLAY_NAME)
     result_rows = [el for el in result_card["body"]["elements"] if str(el.get("content", "")).startswith("**")]
     result_row_texts = [json.dumps(row, ensure_ascii=False).replace("&amp;", "&") for row in result_rows]
     assert len(result_row_texts) == 4, result_row_texts
@@ -657,17 +656,17 @@ async def test_late_join_and_batch_boundary():
         orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=2)
         gateway = FakeGateway()
         assert orch.has_active_batch("chat-1") is False
-        first = await orch.pre_dispatch(make_event("归档 https://example.com/slow-1", message_id="m-1"), gateway)
+        first = await orch.pre_dispatch(make_event("处理 https://example.com/slow-1", message_id="m-1"), gateway)
         assert first["action"] == "skip"
         assert orch.has_active_batch("chat-1")
-        second = await orch.pre_dispatch(make_event("归档 https://example.com/old-2", message_id="m-2"), gateway)
+        second = await orch.pre_dispatch(make_event("处理 https://example.com/old-2", message_id="m-2"), gateway)
         assert second["action"] == "skip"
         batch1 = (await fetch_tasks(orch, 1))[0]["batch_id"]
         assert (await fetch_tasks(orch, 1))[-1]["batch_id"] == batch1
         gate.set()
         await wait_closed(orch, batch1)
         assert orch.has_active_batch("chat-1") is False
-        third = await orch.pre_dispatch(make_event("归档 https://example.com/new-3", message_id="m-3"), gateway)
+        third = await orch.pre_dispatch(make_event("处理 https://example.com/new-3", message_id="m-3"), gateway)
         assert third["action"] == "skip"
         await wait_until(lambda: len(transport.sent_messages) == 4)
         with sqlite3.connect(orch.db_path) as conn:
@@ -704,7 +703,7 @@ async def test_partial_failure_retry_and_attachments():
             "https://example.com/always-fail-3",
             "https://example.com/old-4",
         ]):
-            res = await orch.pre_dispatch(make_event(f"归档 {url}", message_id=f"m-{idx}"), gateway)
+            res = await orch.pre_dispatch(make_event(f"处理 {url}", message_id=f"m-{idx}"), gateway)
             assert res["action"] == "skip"
         tasks = await fetch_tasks(orch, 1)
         batch_id = tasks[0]["batch_id"]
@@ -719,10 +718,10 @@ async def test_partial_failure_retry_and_attachments():
         batch = await fetch_batch(orch, batch_id)
         result_payload = transport.latest_payload(batch["result_card_id"])
         text = json.dumps(result_payload, ensure_ascii=False)
-        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME}}
         assert "共 4 项" not in text and "HTML 附件：" not in text
-        assert "完成 2" not in text and "复用旧档 1" not in text and "失败 1" not in text, text
-        assert "✅ 已完成" in text and "♻️ 复用旧档" in text and "❌ 失败" in text
+        assert "完成 2" not in text and "复用结果 1" not in text and "失败 1" not in text, text
+        assert "✅ 已完成" in text and "♻️ 复用" in text and "❌ 失败" in text
         assert "always-fail-3" in text and "worker exit 2" in text
         progress_payload = transport.cards[batch["progress_card_id"]]["updates"][-1][1]
         header = json.dumps(progress_payload["header"], ensure_ascii=False)
@@ -744,8 +743,8 @@ async def test_duplicate_links_and_dedupe():
         orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=2)
         gateway = FakeGateway()
         # Same source with different tracking params in two separate messages.
-        await orch.pre_dispatch(make_event("归档 https://x.com/a/status/123?s=20", message_id="m-1"), gateway)
-        await orch.pre_dispatch(make_event("再归档 https://x.com/a/status/123?foo=bar", message_id="m-2"), gateway)
+        await orch.pre_dispatch(make_event("处理 https://x.com/a/status/123?s=20", message_id="m-1"), gateway)
+        await orch.pre_dispatch(make_event("再处理 https://x.com/a/status/123?foo=bar", message_id="m-2"), gateway)
         # Same message containing the same canonical link twice creates one task only.
         await orch.pre_dispatch(make_event(
             "https://x.com/b/status/456?s=20 和 https://twitter.com/b/status/456?t=1", message_id="m-3"), gateway)
@@ -761,12 +760,12 @@ async def test_duplicate_links_and_dedupe():
         alias = tasks[1]
         assert primary["status"] == "done" and alias["status"] == "reused"
         assert alias["dedupe_of"] == primary["id"]
-        assert alias["html_state"] == "duplicate"
+        assert alias["attachment_state"] == "duplicate"
         # Only 2 unique HTML files were uploaded (duplicate not re-sent).
         assert len(transport.sent_documents) == 2
         batch = await fetch_batch(orch, batch_id)
         text = json.dumps(transport.latest_payload(batch["result_card_id"]), ensure_ascii=False)
-        assert "同源复用，不重复发送" in text and "♻️ 复用旧档" in text and "复用旧档 1" not in text, text
+        assert "同源复用，不重复发送" in text and "♻️ 复用" in text and "复用结果 1" not in text, text
         await orch.stop()
     print("PASS: duplicate same-source links reuse result, one worker, one attachment, visible in result card")
 
@@ -932,7 +931,7 @@ async def test_worker_timeout_and_subprocess():
         transport = FakeTransport()
         orch, transport = await bound_orchestrator(
             tmp, transport=transport, max_parallel=1, max_retries=0,
-            worker_bin=str(script), worker_profile="scribe", worker_timeout_seconds=1.0)
+            worker_bin=str(script), worker_profile="demo", worker_timeout_seconds=1.0)
         await orch.pre_dispatch(make_event("SIMPLE_MODE https://example.com/sub-1", message_id="m-sub"), FakeGateway())
         await wait_closed(orch, 1)
         await transport.wait_documents(1)
@@ -966,7 +965,7 @@ async def test_interception_guards():
         # non-URL text passes to gateway
         assert await orch.pre_dispatch(make_event("你好，今天怎么样"), gw) is None
         # slash command with URL passes to gateway
-        assert await orch.pre_dispatch(make_event("/archive https://example.com/a"), gw) is None
+        assert await orch.pre_dispatch(make_event("/run https://example.com/a"), gw) is None
         # unauthorized link passes to gateway (which will decline/pair)
         assert await orch.pre_dispatch(make_event("https://example.com/x"), FakeGateway(authorized=False)) is None
         # non-DM and non-feishu pass
@@ -976,13 +975,13 @@ async def test_interception_guards():
         with sqlite3.connect(orch.db_path) as conn:
             assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
         # One message with two distinct links creates two tasks in the same batch.
-        res = await orch.pre_dispatch(make_event("归档 https://example.com/a 和 https://example.com/b", message_id="m-two"), gw)
+        res = await orch.pre_dispatch(make_event("处理 https://example.com/a 和 https://example.com/b", message_id="m-two"), gw)
         assert res["action"] == "skip"
         await wait_closed(orch, 1)
         tasks = await fetch_tasks(orch, 1)
         assert len(tasks) == 2 and len(calls) == 2
         # Duplicate gateway replay of same message_id+url does not create new tasks nor lose tasks.
-        res2 = await orch.pre_dispatch(make_event("归档 https://example.com/a 和 https://example.com/b", message_id="m-two"), gw)
+        res2 = await orch.pre_dispatch(make_event("处理 https://example.com/a 和 https://example.com/b", message_id="m-two"), gw)
         assert res2 and res2["action"] == "skip"
         assert len(await fetch_tasks(orch, 1)) == 2
         await orch.stop()
@@ -1000,12 +999,12 @@ async def test_replay_after_close_creates_no_empty_batch():
 
         orch, transport = await bound_orchestrator(tmp, runner=runner)
         gateway = FakeGateway()
-        await orch.pre_dispatch(make_event("归档 https://example.com/replay", message_id="m-replay"), gateway)
+        await orch.pre_dispatch(make_event("处理 https://example.com/replay", message_id="m-replay"), gateway)
         await wait_closed(orch, 1)
         await wait_until(lambda: len(transport.sent_documents) == 1)
         batches_before = _query(orch, "SELECT id, status FROM batches ORDER BY id")
         cards_before, messages_before = len(transport.create_calls), len(transport.sent_messages)
-        res = await orch.pre_dispatch(make_event("归档 https://example.com/replay", message_id="m-replay"), gateway)
+        res = await orch.pre_dispatch(make_event("处理 https://example.com/replay", message_id="m-replay"), gateway)
         assert res and res["action"] == "skip"
         await asyncio.sleep(0.2)
         assert len(_query(orch, "SELECT id FROM batches")) == len(batches_before)
@@ -1014,7 +1013,7 @@ async def test_replay_after_close_creates_no_empty_batch():
         assert len(calls) == 1
         # The same message_id with one seen URL and one new URL opens a new batch for the new link only.
         res2 = await orch.pre_dispatch(
-            make_event("归档 https://example.com/replay 和 https://example.com/new-one", message_id="m-replay"),
+            make_event("处理 https://example.com/replay 和 https://example.com/new-one", message_id="m-replay"),
             gateway,
         )
         assert res2 and res2["action"] == "skip"
@@ -1054,8 +1053,8 @@ async def test_finalize_failure_keeps_closing_and_restart_redelivers():
         await wait_closed(orch2, 1)
         batch2 = await fetch_batch(orch2, 1)
         assert batch2["result_sent"] == 1 and batch2["result_message_id"], dict(batch2)
-        tasks = _query(orch2, "SELECT status, html_state FROM tasks WHERE batch_id=1")
-        assert [(r["status"], r["html_state"]) for r in tasks] == [("done", "sent")]
+        tasks = _query(orch2, "SELECT status, attachment_state FROM tasks WHERE batch_id=1")
+        assert [(r["status"], r["attachment_state"]) for r in tasks] == [("done", "sent")]
         assert transport2.sent_documents == []  # already-sent HTML is not uploaded twice
         assert len(transport2.sent_messages) == 2  # progress + result
         await orch2.stop()
@@ -1156,11 +1155,11 @@ async def test_schema_migration_and_retention():
         conn.close()
         orch = Orchestrator(data, settings={"history_retention_days": 1})
         orch._ensure_db()
-        assert _query(orch, "PRAGMA user_version")[0][0] == 1
+        assert _query(orch, "PRAGMA user_version")[0][0] == 2
         cols = {r[1] for r in _query(orch, "PRAGMA table_info(task_events)")}
         task_cols = {r[1] for r in _query(orch, "PRAGMA table_info(tasks)")}
         batch_cols = {r[1] for r in _query(orch, "PRAGMA table_info(batches)")}
-        assert "call_id" in cols and "recoveries" in task_cols and "html_state" in task_cols and "attachments_done" in batch_cols
+        assert "call_id" in cols and "recoveries" in task_cols and "attachment_state" in task_cols and "executor" in task_cols and "attachments_done" in batch_cols
         events = _query(orch, "SELECT kind, text FROM task_events")
         assert [(r["kind"], r["text"]) for r in events] == [("tool", "kept")]
         assert (Path(str(db_path)).stat().st_mode & 0o777) == 0o600
@@ -1201,7 +1200,7 @@ async def test_log_privacy_and_permissions():
                     "stderr": "stderr-line", "raw_stdout": "SECRET-RAW-TOOL-OUTPUT"}
 
         orch, transport = await bound_orchestrator(tmp, runner=runner)
-        await orch.pre_dispatch(make_event("归档 https://example.com/secret?token=abc", message_id="m-log"), FakeGateway())
+        await orch.pre_dispatch(make_event("处理 https://example.com/secret?token=abc", message_id="m-log"), FakeGateway())
         await wait_closed(orch, 1)
         task = _query(orch, "SELECT log_path FROM tasks WHERE batch_id=1")[0]
         log_path = Path(task["log_path"])
@@ -1209,7 +1208,7 @@ async def test_log_privacy_and_permissions():
         assert (log_path.stat().st_mode & 0o777) == 0o600
         assert (orch.log_dir.stat().st_mode & 0o777) == 0o700
         text = log_path.read_text(encoding="utf-8")
-        assert "SECRET-RAW-TOOL-OUTPUT" not in text and "SCRIBE-MULTITASK" not in text and "token=abc" not in text, text
+        assert "SECRET-RAW-TOOL-OUTPUT" not in text and "FEISHU-MULTITASK" not in text and "token=abc" not in text, text
         assert "exit=0" in text and "stderr-line" in text
         await orch.stop()
     print("PASS: worker logs are 600/dir 700 and omit prompt, raw stream output and secrets")
@@ -1217,14 +1216,14 @@ async def test_log_privacy_and_permissions():
 
 async def test_result_card_layout_and_empty_attachments():
     tasks = [{"index": i, "status": "done", "title": f"title-{i}", "url": f"https://example.com/{i}",
-              "summary": "S" * 300, "path": f"/vault/a-{i}.md", "html_state": "none",
-              "html_path": "", "html_error": ""} for i in range(1, 30)]
+              "summary": "S" * 300, "path": f"/data/out/a-{i}.md", "attachment_state": "none",
+              "attachment_path": "", "attachment_error": ""} for i in range(1, 30)]
     snapshot = {"batch_id": 1, "elapsed": 5, "total": len(tasks), "tasks": tasks,
                 "steps": [], "total_steps": 0}
     card = cards.batch_result_card(snapshot)
     body = card["body"]["elements"]
     text = json.dumps(card, ensure_ascii=False)
-    assert card["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+    assert card["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME}}
     assert "text_tag_list" not in card["header"] and "template" not in card["header"]
     assert "共 29 项" not in text and "HTML 附件：" not in text and "已完成 29 项" not in text
     assert len(body) == 29, len(body)
@@ -1238,21 +1237,21 @@ async def test_result_card_layout_and_empty_attachments():
         {"index": 1, "status": "failed", "title": "失败任务", "url": "https://example.com/fail",
          "error": "worker exit 2"},
         {"index": 2, "status": "done", "title": "附件失败", "url": "https://example.com/ok",
-         "summary": "摘要", "path": "/vault/a.md", "html_path": "/a.html",
-         "html_state": "failed", "html_error": "upload denied"},
+         "summary": "摘要", "path": "/data/out/a.md", "attachment_path": "/a.html",
+         "attachment_state": "failed", "attachment_error": "upload denied"},
     ]}
     mixed_card = cards.batch_result_card(mixed)
     mixed_text = json.dumps(mixed_card, ensure_ascii=False)
-    assert mixed_card["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+    assert mixed_card["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME}}
     assert "**1. ❌ 失败**" in mixed_text and "错误：worker exit 2" in mixed_text
     assert "**2. ✅ 已完成**" in mixed_text and "附件：发送失败 — upload denied" in mixed_text
     assert "共 2 项" not in mixed_text and "HTML 附件：" not in mixed_text
     # Single-task result cards omit the list index prefix for done/reused/failed rows.
     single_cases = [
-        ("done", "✅ 已完成", {"summary": "摘要", "path": "/vault/done.md", "html_path": "/done.html",
-                               "html_state": "sent"}, ["附件：已发送 done.html"], []),
-        ("reused", "♻️ 复用旧档", {"summary": "旧档摘要", "path": "/vault/old.md", "html_path": "/old.html",
-                                   "html_state": "duplicate"}, ["附件：同源复用，不重复发送"], []),
+        ("done", "✅ 已完成", {"summary": "摘要", "path": "/data/out/done.md", "attachment_path": "/done.html",
+                               "attachment_state": "sent"}, ["附件：已发送 done.html"], []),
+        ("reused", "♻️ 复用", {"summary": "旧档摘要", "path": "/data/out/old.md", "attachment_path": "/old.html",
+                                   "attachment_state": "duplicate"}, ["附件：同源复用，不重复发送"], []),
         ("failed", "❌ 失败", {"error": "worker exit 2"}, ["错误：worker exit 2"], []),
     ]
     for status, label, extra, present, absent in single_cases:
@@ -1271,8 +1270,8 @@ async def test_result_card_layout_and_empty_attachments():
     # Empty snapshot still yields a valid non-empty card; single-turn result header is clean too.
     empty = cards.batch_result_card({"tasks": []})
     assert "暂无任务结果" in json.dumps(empty, ensure_ascii=False)
-    single_card = cards.result_card("结果摘要\n正文", display_name="Scribe")
-    assert single_card["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
+    single_card = cards.result_card("结果摘要\n正文", display_name=DISPLAY_NAME)
+    assert single_card["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME}}
     assert "text_tag_list" not in single_card["header"] and "template" not in single_card["header"]
     # Small sequential tasks stay idempotent without an attachments key.
     small = {"batch_id": 1, "elapsed": 5, "total": 2, "tasks": tasks[:2], "steps": [], "total_steps": 0}
@@ -1293,7 +1292,7 @@ async def test_single_task_hides_count_and_current_line_placeholder():
             return {"returncode": 0, "stdout": success_output("done", "单任务", md, html), "stderr": ""}
 
         orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1)
-        await orch.pre_dispatch(make_event("归档 https://example.com/solo", message_id="m-solo"), FakeGateway())
+        await orch.pre_dispatch(make_event("处理 https://example.com/solo", message_id="m-solo"), FakeGateway())
 
         async def running_placeholder_visible():
             if not transport.cards:
@@ -1332,494 +1331,11 @@ async def test_single_task_hides_count_and_current_line_placeholder():
         # Multi-task batches still show the done+reused / total count block.
         multi = {"elapsed": 3.0, "total": 2, "steps": [], "total_steps": 0, "tasks": [
             {"index": 1, "status": "done", "title": "a"}, {"index": 2, "status": "reused", "title": "b"}]}
-        multi_card = cards.batch_progress_card(multi, display_name="Scribe")
+        multi_card = cards.batch_progress_card(multi, display_name=DISPLAY_NAME)
         assert _progress_count_from_card(multi_card) == "2/2"
         assert len(multi_card["body"]["elements"][0]["columns"][0]["elements"][0]["columns"]) == 2
         await orch.stop()
     print("PASS: single-task progress hides count and shows safe placeholder; multi-task count still shown")
-
-
-async def test_fast_reuse_hit_without_worker():
-    with tempdir() as tmp:
-        source = "https://x.com/alice/status/123?2A=tracking&s=20"
-        canonical = "https://x.com/alice/status/123"
-        md, html = make_archive(tmp, "fast-hit", source=canonical, title="快速复用标题", summary="快速复用摘要")
-        install_fast_reuse_scripts(tmp, {"find": {canonical: {"status": "found", "matches": [str(md)], "unreadable": 0}}})
-        calls = []
-
-        async def runner(task, prompt):
-            calls.append(task["url"])
-            return {"returncode": 0, "stdout": success_output("done", "不应调用", md, html), "stderr": ""}
-
-        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=2)
-        await orch.pre_dispatch(make_event(f"归档 {source}", message_id="m-fast"), FakeGateway())
-        await wait_closed(orch, 1)
-        await transport.wait_documents(1)
-        assert calls == []
-        task = (await fetch_tasks(orch, 1))[0]
-        assert task["status"] == "reused" and task["title"] == "快速复用标题" and task["summary"] == "快速复用摘要"
-        assert Path(task["md_path"]) == md.resolve() and Path(task["html_path"]) == html.resolve()
-        assert task["html_state"] == "sent"
-        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
-        assert len(transport.sent_documents) == 1 and Path(transport.sent_documents[0]["path"]) == html.resolve()
-        result_payload = transport.latest_payload(transport.result_card_id())
-        result_text = json.dumps(result_payload, ensure_ascii=False)
-        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": "Scribe"}}
-        assert "**♻️ 复用旧档**  快速复用标题" in result_text
-        assert "快速复用摘要" in result_text and "附件：已发送" in result_text
-        progress = transport.latest_payload(transport.progress_card_id())
-        assert "progress_count" not in json.dumps(progress, ensure_ascii=False)
-        assert _query(orch, "SELECT COUNT(*) n FROM task_events WHERE batch_id=1")[0]["n"] == 0
-        log_path = Path(task["log_path"])
-        assert log_path.is_file() and "fast-reuse" in log_path.read_text(encoding="utf-8")
-        # Replaying the message after close reuses the closed batch idempotently.
-        await orch.pre_dispatch(make_event(f"归档 {source}", message_id="m-fast"), FakeGateway())
-        await asyncio.sleep(0.1)
-        assert len(_query(orch, "SELECT id FROM batches")) == 1
-        assert len(transport.create_calls) == 2 and len(transport.sent_documents) == 1
-        await orch.stop()
-    print("PASS: fast archive reuse completes without worker/model; one card pair and one HTML attachment")
-
-
-async def test_fast_reuse_fallback_cases():
-    source = "https://example.com/fast-fallback"
-    cases = [
-        ("miss", None, "摘要", {"status": "not_found", "matches": [], "unreadable": 0}, "ok"),
-        ("unreadable", None, "摘要", {"status": "found", "unreadable": 1}, "ok"),
-        ("partial", "部分归档（仅推文文本）", "摘要", "found", "ok"),
-        ("no_summary", None, None, "found", "ok"),
-        ("render_fail", None, "摘要", "found", "fail"),
-        ("rejected", None, "摘要", "found", "rejected"),
-        ("bad_hash", None, "摘要", "found", "bad_hash"),
-        ("bad_md_hash", None, "摘要", "found", "bad_md_hash"),
-        ("missing_html", None, "摘要", "found", "missing_html"),
-        ("timeout", None, "摘要", "found", "timeout"),
-    ]
-    for name, status, summary, find_mode, render_mode in cases:
-        with tempdir() as tmp:
-            md, html = make_archive(tmp, name, source=source, title="回退标题", summary=summary, status=status)
-            if find_mode == "found":
-                find = {source: {"status": "found", "matches": [str(md)], "unreadable": 0}}
-            elif isinstance(find_mode, dict):
-                if find_mode.get("status") == "found":
-                    find_mode = {**find_mode, "matches": [str(md)]}
-                find = {source: find_mode}
-            cfg = {"find": find, "render_mode": "fail" if render_mode == "fail" else "ok"}
-            if render_mode not in ("ok", "fail"):
-                cfg["render_mode"] = render_mode
-            if render_mode == "timeout":
-                cfg["render_sleep"] = 0.2
-            install_fast_reuse_scripts(tmp, cfg)
-            calls = []
-
-            async def runner(task, prompt, _tmp=tmp):
-                calls.append(task["url"])
-                md2, html2 = make_files(_tmp, f"fb-{task['id']}")
-                return {"returncode": 0, "stdout": success_output("done", "回退完成", md2, html2), "stderr": ""}
-
-            old_timeout = multitask.FAST_REUSE_RENDER_TIMEOUT
-            if render_mode == "timeout":
-                multitask.FAST_REUSE_RENDER_TIMEOUT = 0.05
-            try:
-                orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1)
-                await orch.pre_dispatch(make_event(f"归档 {source}", message_id=f"m-fb-{name}"), FakeGateway())
-                await wait_closed(orch, 1)
-                await transport.wait_documents(1)
-            finally:
-                multitask.FAST_REUSE_RENDER_TIMEOUT = old_timeout
-            task = (await fetch_tasks(orch, 1))[0]
-            assert calls == [source], (name, calls)
-            assert task["status"] == "done" and task["title"] == "回退完成", (name, dict(task))
-            assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2, name
-            await orch.stop()
-    # Missing skill scripts and the explicit off switch both fall back to the worker.
-    for disabled in (False, True):
-        with tempdir() as tmp:
-            source = "https://example.com/fast-fallback"
-            md, html = make_archive(tmp, "fast", source=source, title="标题", summary="摘要")
-            if disabled:
-                install_fast_reuse_scripts(tmp, {"find": {source: {"status": "found", "matches": [str(md)], "unreadable": 0}}})
-            calls = []
-
-            async def runner(task, prompt, _tmp=tmp):
-                calls.append(task["url"])
-                md2, html2 = make_files(_tmp, f"fb-{task['id']}")
-                return {"returncode": 0, "stdout": success_output("done", "回退完成", md2, html2), "stderr": ""}
-
-            settings = {"fast_reuse_enabled": False} if disabled else {}
-            orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1, **settings)
-            await orch.pre_dispatch(make_event(f"归档 {source}", message_id=f"m-fb2-{disabled}"), FakeGateway())
-            await wait_closed(orch, 1)
-            await transport.wait_documents(1)
-            assert calls == [source] and len(transport.create_calls) == 2, disabled
-            await orch.stop()
-    print("PASS: fast reuse falls back to worker for miss/invalid/partial/damaged/timeout/missing script/disabled")
-
-
-async def test_fast_reuse_concurrent_dedupe():
-    with tempdir() as tmp:
-        sources = [f"https://example.com/fast-{i}" for i in range(5)]
-        find = {}
-        for i, source in enumerate(sources):
-            md, html = make_archive(tmp, f"fast-{i}", source=source, title=f"复用{i + 1}", summary=f"摘要{i + 1}")
-            find[source] = {"status": "found", "matches": [str(md)], "unreadable": 0}
-        install_fast_reuse_scripts(tmp, {"find": find})
-        calls = []
-
-        async def runner(task, prompt):
-            calls.append(task["url"])
-            raise AssertionError("fast-reused task must not start a worker")
-
-        orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=6)
-        text = " ".join(f"归档 {source}" for source in sources) + f" 再重复 {sources[0]}"
-        await orch.pre_dispatch(make_event(text, message_id="m-multi-fast"), FakeGateway())
-        await wait_closed(orch, 1, timeout=8)
-        await transport.wait_documents(5)
-        assert calls == []
-        tasks = await fetch_tasks(orch, 1)
-        assert len(tasks) == 5 and all(t["status"] == "reused" for t in tasks), [dict(t) for t in tasks]
-        assert len({t["md_path"] for t in tasks}) == 5
-        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
-        assert len(transport.sent_documents) == 5 and len({d["path"] for d in transport.sent_documents}) == 5
-        assert _progress_count_from_card(transport.latest_payload(transport.progress_card_id())) == "5/5"
-        result_text = json.dumps(transport.latest_payload(transport.result_card_id()), ensure_ascii=False)
-        for i in range(1, 6):
-            assert f"**{i}. ♻️ 复用旧档**  复用{i}" in result_text, result_text
-        assert result_text.count("♻️ 复用旧档") == 5
-        await orch.stop()
-        orch2, transport2 = await bound_orchestrator(tmp, runner=runner, max_parallel=6)
-        await orch2.pre_dispatch(make_event(text, message_id="m-multi-fast"), FakeGateway())
-        await asyncio.sleep(0.1)
-        assert len(_query(orch2, "SELECT id FROM batches")) == 1
-        assert transport2.create_calls == [] and transport2.sent_documents == []
-        await orch2.stop()
-    print("PASS: concurrent fast-reuse batch has zero model calls, one card pair, deduped uploads, replay/restart idempotent")
-
-
-WECHAT_URL = "https://mp.weixin.qq.com/s/prefetch-fixture-1"
-
-
-def _wechat_success_html():
-    paragraphs = [
-        f"第{i}段：这是用于验证微信文章正文段落结构、事实信息与配图上下文的测试正文，包含足够长度以确保不会被判定为正文过短，并保留原文信息。" * 2
-        for i in range(1, 11)
-    ]
-    parts = [
-        '<html><head><meta property="og:title" content="微信预取标题" />',
-        '<meta name="author" content="作者甲" />',
-        '<meta property="og:description" content="一句话摘要" />',
-        '<script>var nickname = htmlDecode("测试公众号");var createTime = \'2026-12-28 10:00\';var ct = "1798423200";</script>',
-        '</head><body><h1 id="activity-name">微信预取标题</h1>',
-        '<div class="rich_media_content" id="js_content" style="visibility: hidden;">',
-        f"<p>{paragraphs[0]}</p><p>{paragraphs[1]}</p>",
-        f"<p>{paragraphs[2]} 如下数据对比图展示了三个模型在测试集上的表现，这组数据与结论密切相关。</p>",
-        '<figure><img alt="图1 性能对比" data-src="https://mmbiz.qpic.cn/mmbiz_png/chart1/640?wx_fmt=png&amp;from=appmsg" '
-        'data-w="1200" data-ratio="0.6" data-type="png" />',
-        '<figcaption>图1：三个模型性能对比（数据来源：实测）</figcaption></figure>',
-        '<img alt="图1 性能对比" data-src="https://mmbiz.qpic.cn/mmbiz_png/chart1/640?wx_fmt=png&amp;from=appmsg" '
-        'data-w="1200" data-ratio="0.6" data-type="png" />',
-        f"<p>{paragraphs[3]}</p><p>{paragraphs[4]} 系统架构流程如下图所示，说明数据如何进入训练与推理。</p>",
-        '<img alt="图2 架构流程" data-src="https://mmbiz.qpic.cn/mmbiz_png/arch2/640?wx_fmt=png&amp;from=appmsg" '
-        'data-w="1000" data-ratio="0.5" data-type="png" />',
-        f"<p>{paragraphs[5]}</p>",
-        '<img alt="分隔线" data-src="https://mmbiz.qpic.cn/mmbiz_png/divider3/640?wx_fmt=png" data-w="900" data-ratio="0.5" />',
-        '<img alt="扫码关注领取福利" data-src="https://mmbiz.qpic.cn/mmbiz_png/qr4/640?wx_fmt=png" data-w="600" data-ratio="1" />',
-        f"<p>{paragraphs[6]} 扫码关注公众号，领取福利优惠。</p>",
-        '<img alt="icon" data-src="https://mmbiz.qpic.cn/mmbiz_png/icon5/640?wx_fmt=png" data-w="32" data-ratio="1" />',
-        '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="" />',
-        f"<p>{paragraphs[7]}</p><p>{paragraphs[8]}</p><p>{paragraphs[9]}</p>",
-        '</div><script>var ignored = "not body";</script></body></html>',
-    ]
-    return "".join(parts)
-
-
-def _wechat_fixture(tmp: Path, name: str, content) -> Path:
-    path = tmp / name
-    if isinstance(content, bytes):
-        path.write_bytes(content)
-    else:
-        path.write_text(content, encoding="utf-8")
-    return path
-
-
-@contextmanager
-def fake_wechat_curl(tmp: Path, fixture: Path, *, status: str = "200", exit_code: int = 0,
-                     sleep: float = 0.0, calls_name: str = "curl.calls"):
-    script = tmp / f"fake_curl_{time.monotonic_ns()}.py"
-    calls = tmp / calls_name
-    script.write_text(
-        "#!/usr/bin/env python3\n"
-        "import shutil,sys,time\n"
-        "args=sys.argv[1:]\n"
-        f"open({str(calls)!r},'a',encoding='utf-8').write(' '.join(args)+'\\n')\n"
-        f"time.sleep({sleep!r})\n"
-        f"if {exit_code!r}:\n"
-        "    print('curl: (22) simulated upstream failure', file=sys.stderr)\n"
-        f"    sys.exit({exit_code!r})\n"
-        "out=args[args.index('-o')+1]\n"
-        f"shutil.copyfile({str(fixture)!r}, out)\n"
-        f"print({status!r})\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    previous = os.environ.get(multitask.wechat_prefetch.CURL_BINARY_ENV)
-    os.environ[multitask.wechat_prefetch.CURL_BINARY_ENV] = str(script)
-    try:
-        yield calls
-    finally:
-        if previous is None:
-            os.environ.pop(multitask.wechat_prefetch.CURL_BINARY_ENV, None)
-        else:
-            os.environ[multitask.wechat_prefetch.CURL_BINARY_ENV] = previous
-
-
-async def test_wechat_prefetch_success_and_material():
-    with tempdir() as tmp:
-        fixture = _wechat_fixture(tmp, "wx-success.html", _wechat_success_html())
-        captured = []
-
-        async def runner(task, prompt):
-            captured.append((dict(task), prompt))
-            material_dir = tmp / "data" / "prefetch" / f"task-{task['id']}-attempt-1"
-            assert (material_dir / "material.json").is_file()
-            assert (material_dir / "material.md").is_file()
-            assert (material_dir / "body.txt").is_file()
-            assert not (material_dir / ".source.html").exists()
-            md, html = make_files(tmp, f"wx-{task['id']}")
-            return {"returncode": 0, "stdout": success_output("done", "微信归档", md, html), "stderr": ""}
-
-        with fake_wechat_curl(tmp, fixture) as calls:
-            orch, transport = await bound_orchestrator(
-                tmp, runner=runner, max_parallel=1, wechat_prefetch_timeout_seconds=2.0)
-            await orch.pre_dispatch(make_event(f"归档 {WECHAT_URL}", message_id="m-wx-ok"), FakeGateway())
-            await wait_closed(orch, 1)
-            await transport.wait_documents(1)
-            assert calls.read_text(encoding="utf-8").count("\n") == 1
-            call_args = calls.read_text(encoding="utf-8")
-            assert "--max-time" in call_args and "Mozilla/5.0" in call_args and WECHAT_URL in call_args
-            assert "--retry" in call_args and " 0 " in call_args
-
-            material_dir = tmp / "data" / "prefetch" / "task-1-attempt-1"
-            assert material_dir.is_dir()
-            prefetch_root = tmp / "data" / "prefetch"
-            assert stat.S_IMODE(prefetch_root.stat().st_mode) == 0o700
-            assert stat.S_IMODE(material_dir.stat().st_mode) == 0o700
-            for name in ("material.json", "material.md", "body.txt"):
-                assert stat.S_IMODE((material_dir / name).stat().st_mode) == 0o600, name
-            assert sorted(path.name for path in material_dir.iterdir()) == ["body.txt", "material.json", "material.md"]
-            material = json.loads((material_dir / "material.json").read_text(encoding="utf-8"))
-            assert material["title"] == "微信预取标题"
-            assert material["author"] == "作者甲" and material["account"] == "测试公众号"
-            assert material["publish_time"] == "2026-12-28 10:00"
-            assert material["extraction_mode"] == "js_content" and material["body_visible_chars"] >= 500
-            assert material["paragraph_count"] >= 11 and "\n\n" in material["body"]
-            assert "第1段" in material["body"] and "第10段" in material["body"]
-            assert "not body" not in material["body"]
-            images = material["images"]
-            assert len(images) == 7 and material["image_summary"] == {
-                "total": 7, "candidates": 2, "skipped": 5,
-                "skipped_reasons": {"duplicate": 1, "decorative": 1, "ad_or_promo": 1, "too_small": 1, "placeholder": 1},
-            }, material["image_summary"]
-            chart, duplicate, arch, decorative, ad, tiny, placeholder = images
-            assert chart["classification"] == "candidate" and chart["vision_rank"] == 2 and chart["vision_recommended"]
-            assert chart["url"] == "https://mmbiz.qpic.cn/mmbiz_png/chart1/640?wx_fmt=png&from=appmsg"
-            assert chart["data_src"] == chart["url"] and "&amp;" not in chart["url"]
-            assert chart["width"] == 1200 and chart["height"] == 720 and chart["type"] == "png"
-            assert chart["alt"] == "图1 性能对比" and "性能对比" in chart["caption"]
-            assert "数据对比图" in chart["context_before"] and "图1" in chart["context_after"]
-            assert duplicate["classification"] == "skipped" and duplicate["reason"] == "duplicate_of_1"
-            assert arch["classification"] == "candidate" and arch["vision_rank"] == 1 and arch["vision_recommended"]
-            assert arch["alt"] == "图2 架构流程" and "系统架构流程" in arch["context_before"]
-            assert decorative["classification"] == "skipped" and decorative["reason"] == "decorative"
-            assert ad["classification"] == "skipped" and ad["reason"] == "ad_or_promo"
-            assert tiny["classification"] == "skipped" and tiny["reason"] == "too_small"
-            assert placeholder["classification"] == "skipped" and placeholder["reason"] == "placeholder"
-            assert placeholder["url"] == "" and "data:image" in placeholder["src"]
-            assert [c["index"] for c in material["vision_candidates"]] == [3, 1]
-            assert [c["rank"] for c in material["vision_candidates"]] == [1, 2]
-            material_md = (material_dir / "material.md").read_text(encoding="utf-8")
-            assert "第1段" in material_md and "图1 性能对比" in material_md
-            assert "https://mmbiz.qpic.cn/mmbiz_png/arch2/640" in material_md and "跳过 5 张" in material_md
-            assert (material_dir / "body.txt").read_text(encoding="utf-8").strip() == material["body"]
-
-        assert len(captured) == 1
-        task, prompt = captured[0]
-        assert task["status"] == "running" and task["url"] == WECHAT_URL
-        assert prompt.startswith(f"SCRIBE-MULTITASK:{task['id']}")
-        assert "预取素材（插件已用 curl + Python 配方确定性抓取；成功" in prompt
-        assert "不要再用 browser / web_extract / curl 重复抓取同一篇文章" in prompt
-        assert str(material_dir / "material.md") in prompt and str(material_dir / "material.json") in prompt
-        assert str(material_dir / "body.txt") in prompt
-        for expected in ("标题=微信预取标题", "公众号=测试公众号", "作者=作者甲", "发布时间=2026-12-28 10:00",
-                         "图片 7 张", "候选 2", "已过滤 5", "#3/rank1", "#1/rank2"):
-            assert expected in prompt, expected
-        for rule in ("若保留的关键图", "vision_analyze", "单篇通常不超过 2 次 vision",
-                     "不要用 delegate_task/子代理批量", "不要直接对远程 URL 调用", "不要对分类为 skipped",
-                     "不要臆造", "不要删除关键图片", "不要局限于候选清单", "优先保留并写明来源与图注"):
-            assert rule in prompt, rule
-        assert '"md_path":"Markdown 绝对路径或空"' in prompt and "status=done/reused 时" in prompt
-
-        tasks = await fetch_tasks(orch, 1)
-        assert tasks[0]["status"] == "done" and tasks[0]["title"] == "微信归档", dict(tasks[0])
-        assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2
-        assert len(transport.sent_documents) == 1
-        assert "微信归档" in json.dumps(transport.latest_payload(transport.result_card_id()), ensure_ascii=False)
-        log_text = Path(tasks[0]["log_path"]).read_text(encoding="utf-8")
-        assert "prefetch=ok" in log_text and "微信预取标题" not in log_text
-        await orch.stop()
-    print("PASS: WeChat prefetch writes metadata/body/images material and injects prompt+vision rules")
-
-
-async def test_wechat_prefetch_fallbacks():
-    success_html = _wechat_success_html()
-    verify_shell = (
-        "<html><head><title></title></head><body>"
-        "<script>window.PAGE_MID='mmbizwap:secitptpage/verify.html';</script>"
-        "<div>环境异常，完成验证后即可继续访问</div></body></html>"
-    )
-    short_html = (
-        '<html><head><meta property="og:title" content="太短" /><meta name="author" content="甲" />'
-        '<script>var nickname = htmlDecode("号"); var createTime = \'2026-12-28 10:00\';</script></head><body>'
-        '<div id="js_content"><p>太短了</p></div></body></html>'
-    )
-    no_title_html = success_html.replace('property="og:title" content="微信预取标题"', 'property="og:title" content=""')
-    no_title_html = no_title_html.replace('<h1 id="activity-name">微信预取标题</h1>', '<h1 id="activity-name"></h1>')
-    cases = [
-        ("verify_shell", WECHAT_URL, verify_shell, {}, {}, 1),
-        ("timeout", WECHAT_URL, success_html, {"sleep": 3.0}, {"wechat_prefetch_timeout_seconds": 0.1}, 1),
-        ("curl_failed", WECHAT_URL, success_html, {"exit_code": 22}, {}, 1),
-        ("http_500", WECHAT_URL, success_html, {"status": "500"}, {}, 1),
-        ("body_too_short", WECHAT_URL, short_html, {}, {}, 1),
-        ("abnormal_data", WECHAT_URL, b"\x00\xff\xfe\x01not-html" * 20, {}, {}, 1),
-        ("missing_title", WECHAT_URL, no_title_html, {}, {}, 1),
-        ("non_wechat", "https://example.com/not-wechat", success_html, {}, {}, 0),
-        ("disabled", WECHAT_URL, success_html, {}, {"wechat_prefetch_enabled": False}, 0),
-    ]
-    for name, url, content, curl_kwargs, settings, expected_calls in cases:
-        with tempdir() as tmp:
-            fixture = _wechat_fixture(tmp, f"{name}.html", content)
-            prompts = []
-
-            async def runner(task, prompt, _tmp=tmp, _prompts=prompts):
-                _prompts.append(prompt)
-                md, html = make_files(_tmp, f"fallback-{task['id']}")
-                return {"returncode": 0, "stdout": success_output("done", "回退完成", md, html), "stderr": ""}
-
-            with fake_wechat_curl(tmp, fixture, **curl_kwargs) as calls:
-                orch, transport = await bound_orchestrator(
-                    tmp, runner=runner, max_parallel=1, **settings)
-                await orch.pre_dispatch(make_event(f"归档 {url}", message_id=f"m-wx-{name}"), FakeGateway())
-                await wait_closed(orch, 1, timeout=8)
-                await transport.wait_documents(1)
-                call_lines = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
-                assert len(call_lines) == expected_calls, (name, call_lines)
-                assert not (tmp / "data" / "prefetch" / "task-1-attempt-1").exists(), name
-            assert len(prompts) == 1, name
-            task = (await fetch_tasks(orch, 1))[0]
-            assert task["status"] == "done" and task["title"] == "回退完成", (name, dict(task))
-            assert "预取素材" not in prompts[0] and "vision_analyze" not in prompts[0], name
-            assert ("material.json" not in prompts[0] and "尚未预取" not in prompts[0]), name
-            assert prompts[0] == multitask.build_worker_prompt(
-                {"id": task["id"], "url": task["url"], "text": task["text"]}), name
-            assert len(transport.create_calls) == 2 and len(transport.sent_messages) == 2, name
-            assert len(transport.sent_documents) == 1, name
-            result_text = json.dumps(transport.latest_payload(transport.result_card_id()), ensure_ascii=False)
-            assert "回退完成" in result_text, name
-            log_text = Path(task["log_path"]).read_text(encoding="utf-8")
-            if expected_calls:
-                assert "prefetch=fallback" in log_text, (name, log_text[:200])
-            else:
-                assert "prefetch=" not in log_text, name
-            await orch.stop()
-    print("PASS: WeChat prefetch failure/non-WeChat/timeout/short/abnormal fall back to unchanged worker path")
-
-
-async def test_wechat_prefetch_fast_reuse_priority():
-    with tempdir() as tmp:
-        fixture = _wechat_fixture(tmp, "wx-fast.html", _wechat_success_html())
-        md, html = make_archive(tmp, "wx-fast", source=WECHAT_URL, title="微信旧档", summary="旧档摘要")
-        install_fast_reuse_scripts(tmp, {"find": {WECHAT_URL: {
-            "status": "found", "matches": [str(md)], "unreadable": 0}}})
-        calls_made = []
-
-        async def runner(task, prompt):
-            calls_made.append(task["id"])
-            raise AssertionError("fast reuse hit must not start a worker or prefetch")
-
-        with fake_wechat_curl(tmp, fixture) as calls:
-            orch, transport = await bound_orchestrator(tmp, runner=runner, max_parallel=1)
-            await orch.pre_dispatch(make_event(f"归档 {WECHAT_URL}", message_id="m-wx-fast"), FakeGateway())
-            await wait_closed(orch, 1)
-            await transport.wait_documents(1)
-            assert not calls.exists(), "fast-reuse hit must not call curl"
-        task = (await fetch_tasks(orch, 1))[0]
-        assert task["status"] == "reused" and task["title"] == "微信旧档", dict(task)
-        assert calls_made == [] and len(transport.create_calls) == 2
-        prefetch_root = tmp / "data" / "prefetch"
-        assert not prefetch_root.exists() or list(prefetch_root.iterdir()) == []
-        await orch.stop()
-    print("PASS: fast-reuse hit takes priority over WeChat prefetch (0 curl / 0 worker)")
-
-
-async def test_wechat_prompt_rules_and_parser_edges():
-    task = {"id": 7, "url": WECHAT_URL, "text": "归档这个"}
-    base = multitask.build_worker_prompt(task)
-    assert "预取素材" not in base and "vision_analyze" not in base
-    failed = multitask.build_worker_prompt(task, prefetch={"ok": False, "reason": "timeout"})
-    assert failed == base
-    prefetch = {
-        "ok": True, "material_md": "/tmp/m.md", "material_json": "/tmp/m.json", "body_path": "/tmp/b.txt",
-        "title": "标题", "author": "作者", "account": "公众号", "publish_time": "2026-12-28 10:00",
-        "body_len": 1200, "vision_candidates": [], "image_summary": {"total": 1, "candidates": 0, "skipped": 1},
-    }
-    prompt = multitask.build_worker_prompt(task, prefetch=prefetch)
-    assert "无高置信候选" in prompt and "正文/图注已足够理解时可不调用 vision" in prompt
-    assert "若保留的关键图" in prompt and "不要对分类为 skipped" in prompt
-    assert "单篇通常不超过 2 次 vision" in prompt and "不要直接对远程 URL 调用" in prompt
-    assert base.split("要求：\n", 1)[1] in prompt
-
-    wp = multitask.wechat_prefetch
-    assert wp.is_wechat_url(WECHAT_URL) and wp.is_wechat_url("http://mp.weixin.qq.com/s/x")
-    assert not wp.is_wechat_url("https://example.com/x") and not wp.is_wechat_url("ftp://mp.weixin.qq.com/s/x")
-    encoded = (
-        "<html><head><meta property='og:title' content='卡片标题' /><meta name='author' content='' />"
-        "<script>var nickname = htmlDecode('卡片号'); var ct = '1798423200';</script></head><body>"
-        "<div id='js_content'></div><script>var content_noencode: '"
-        "<p>第一段内容，包含足够长度的卡片正文用于解码，并说明这是一张知识卡片正文。</p>"
-        "<p>第二段内容，继续说明卡片信息，确保去空白后的正文长度超过内容卡片的最小阈值。</p>"
-        "';</script></body></html>"
-    )
-    # content_noencode is normally assigned as a JS property; mirror the real recipe's key form.
-    encoded = encoded.replace("var content_noencode: '", "content_noencode: '")
-    parsed = wp.parse_wechat_html(encoded, WECHAT_URL)
-    assert parsed["extraction_mode"] == "content_noencode"
-    assert parsed["body"].startswith("第一段内容") and "第二段内容" in parsed["body"]
-    assert parsed["publish_time"] == "2026-12-28 10:00" and parsed["account"] == "卡片号"
-    for raw in ("", "<html><body>环境异常，完成验证后即可继续访问</body></html>", "<html><body>nothing</body></html>"):
-        try:
-            wp.parse_wechat_html(raw, WECHAT_URL)
-        except wp.WechatPrefetchError as exc:
-            assert exc.reason in {"empty_html", "verify_shell", "missing_js_content", "body_too_short", "missing_title"}
-        else:
-            raise AssertionError("invalid payload must fail")
-    print("PASS: prompt vision rules, no-prefetch fallback prompt identical, content_noencode and parser edges")
-
-
-async def test_wechat_prefetch_retention_prune():
-    with tempdir() as tmp:
-        orch = make_orchestrator(tmp, history_retention_days=1.0)
-        orch._ensure_db()
-        orch.prefetch_dir.mkdir(parents=True, exist_ok=True)
-        old = orch.prefetch_dir / "task-1-attempt-1"
-        new = orch.prefetch_dir / "task-2-attempt-1"
-        for folder in (old, new):
-            folder.mkdir(mode=0o700)
-            (folder / "material.json").write_text("{}", encoding="utf-8")
-        stale = time.time() - 3 * 86400
-        os.utime(old, (stale, stale))
-        orch._prune_history_sync()
-        assert not old.exists() and new.exists()
-    print("PASS: old prefetch material directories are pruned with history retention")
 
 
 async def main():
@@ -1841,14 +1357,6 @@ async def main():
     await test_schema_migration_and_retention()
     await test_log_privacy_and_permissions()
     await test_result_card_layout_and_empty_attachments()
-    await test_fast_reuse_hit_without_worker()
-    await test_fast_reuse_fallback_cases()
-    await test_fast_reuse_concurrent_dedupe()
-    await test_wechat_prefetch_success_and_material()
-    await test_wechat_prefetch_fallbacks()
-    await test_wechat_prefetch_fast_reuse_priority()
-    await test_wechat_prompt_rules_and_parser_edges()
-    await test_wechat_prefetch_retention_prune()
     await test_insert_while_running_and_grace_boundary()
     await test_late_join_and_batch_boundary()
     await test_partial_failure_retry_and_attachments()

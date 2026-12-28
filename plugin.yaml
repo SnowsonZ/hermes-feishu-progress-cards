@@ -1,8 +1,8 @@
-name: scribe-feishu-cards
-label: Scribe Feishu Cards
-version: 0.2.10
+name: feishu-progress-cards
+label: Feishu Progress Cards
+version: 0.3.0
 requires_hermes: ">=1.1.0"
-description: Render one updating progress card and one final result card in Feishu or Lark direct messages, and aggregate multi-link archive tasks into one progress card and one result card.
+description: Render one updating progress card and one final result card in Feishu or Lark direct messages, and aggregate multi-target tasks into one progress card and one result card with pluggable task executors.
 python_dependencies:
   - "lark-oapi>=1.7.5,<2"
 provides_hooks:
@@ -13,14 +13,14 @@ provides_hooks:
 config_schema:
   display_name:
     type: str
-    default: Scribe
+    default: Feishu Cards
     label: Card title
     description: Name shown on progress and result cards, up to 40 characters.
   enabled:
     type: bool
     default: true
     label: Enable multi-task batching
-    description: Intercept Feishu DM link messages into isolated archive tasks with aggregated cards.
+    description: Intercept Feishu DM link messages into isolated tasks with aggregated cards.
   intercept_scope:
     type: str
     default: dm
@@ -30,7 +30,7 @@ config_schema:
     type: int
     default: 6
     label: Parallel workers
-    description: Maximum number of isolated archive workers running at the same time (default 6).
+    description: Maximum number of isolated task workers running at the same time (default 6).
   max_retries:
     type: int
     default: 1
@@ -65,7 +65,7 @@ config_schema:
     type: int
     default: 2
     label: Attachment retries
-    description: Extra attempts for HTML attachment delivery after a failure.
+    description: Extra attempts for attachment delivery after a failure.
   worker_bin:
     type: str
     default: ""
@@ -91,18 +91,3 @@ config_schema:
     default: 30
     label: History retention (days)
     description: Delete closed batch records, task events and worker logs older than this many days (0 keeps forever).
-  fast_reuse_enabled:
-    type: bool
-    default: true
-    label: Fast archive reuse
-    description: Reuse a complete existing archive via find_archive_source.py + render_archive_html.py without an LLM worker; fall back to the worker when missing or uncertain.
-  wechat_prefetch_enabled:
-    type: bool
-    default: true
-    label: WeChat deterministic prefetch
-    description: For new mp.weixin.qq.com links after fast-reuse misses, fetch one bounded curl snapshot with metadata/body/images before the worker and inject the material path and image rules into the prompt; any failure falls back to the original worker path.
-  wechat_prefetch_timeout_seconds:
-    type: float
-    default: 8
-    label: WeChat prefetch timeout (seconds)
-    description: Bounded timeout for the single Chrome-UA curl prefetch of a WeChat article.

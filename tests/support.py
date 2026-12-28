@@ -14,19 +14,20 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+DISPLAY_NAME = "Feishu Cards"
 
 
 def load_package():
     spec = importlib.util.spec_from_file_location(
-        "scribe_cards", ROOT / "src" / "__init__.py", submodule_search_locations=[str(ROOT / "src")])
+        "feishu_progress_cards", ROOT / "src" / "__init__.py", submodule_search_locations=[str(ROOT / "src")])
     module = importlib.util.module_from_spec(spec)
-    sys.modules["scribe_cards"] = module
+    sys.modules["feishu_progress_cards"] = module
     spec.loader.exec_module(module)
-    from scribe_cards import cards, multitask  # type: ignore
-    return cards, multitask
+    from feishu_progress_cards import cards, extensions, multitask  # type: ignore
+    return cards, multitask, extensions
 
 
-cards, multitask = load_package()
+cards, multitask, extensions = load_package()
 Orchestrator = multitask.Orchestrator
 
 
@@ -149,12 +150,25 @@ def make_orchestrator(tmp: Path, *, runner=None, transport=None, **settings):
                 "card_api_retries": 3, "attachment_retries": 1}
     defaults.update(settings)
     return Orchestrator(tmp / "data", settings=defaults, runner=runner, transport=transport,
-                        display_name="Scribe", profile_home=tmp / "profile")
+                        display_name=DISPLAY_NAME, profile_home=tmp / "profile")
 
 
 async def bound_orchestrator(tmp: Path, *, runner=None, transport=None, **settings):
     transport = FakeTransport() if transport is None else transport
-    orch = make_orchestrator(tmp, runner=runner, transport=transport, **settings)
+    executor = settings.pop("executor", None)
+    registry = settings.pop("registry", None)
+    kwargs = {}
+    if executor is not None:
+        kwargs["executor"] = executor
+    if registry is not None:
+        kwargs["registry"] = registry
+    orch = make_orchestrator(tmp, runner=runner, transport=transport, **settings) if not (executor or registry) \
+        else Orchestrator(tmp / "data", settings={
+            "max_retries": 1, "worker_timeout_seconds": 5.0, "retry_backoff_seconds": 0.0,
+            "finalize_grace_seconds": 0.08, "card_update_interval_seconds": 0.01,
+            "card_api_retries": 3, "attachment_retries": 1, **settings,
+        }, runner=runner, transport=transport, display_name=DISPLAY_NAME,
+            profile_home=tmp / "profile", **kwargs)
     await orch.bind_adapter(transport)
     return orch, transport
 
@@ -172,18 +186,17 @@ async def wait_until(predicate, timeout=5.0, interval=0.01):
 
 
 def make_files(tmp: Path, name: str):
-    archive = tmp / "vault" / "knowledge" / "Archive" / "2026-12-28"
-    assets = archive / "assets" / name
-    assets.mkdir(parents=True, exist_ok=True)
-    md, html = archive / f"{name}.md", assets / f"{name}.html"
-    md.write_text(f"# {name}\n", encoding="utf-8")
-    html.write_text(f"<html><body>{name}</body></html>", encoding="utf-8")
-    return str(md), str(html)
+    out = tmp / "out" / name
+    out.mkdir(parents=True, exist_ok=True)
+    result, attachment = out / f"{name}.md", out / f"{name}.html"
+    result.write_text(f"# {name}\n", encoding="utf-8")
+    attachment.write_text(f"<html><body>{name}</body></html>", encoding="utf-8")
+    return str(result), str(attachment)
 
 
-def success_output(status, title, md, html, summary="核心摘要"):
+def success_output(status, title, result, attachment, summary="核心摘要", error=""):
     payload = {"status": status, "title": title, "summary": summary,
-               "md_path": md, "html_path": html, "error": ""}
+               "result_path": result, "attachment_path": attachment, "error": error}
     return "完成。\n```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```\n"
 
 
@@ -194,10 +207,10 @@ def success_runner(tmp: Path, *, prefix="doc", status="done", title=None, summar
             on_task(task)
         if prompts is not None:
             prompts[task["url"]] = prompt
-        md, html = make_files(tmp, f"{prefix}-{task['id']}")
+        result, attachment = make_files(tmp, f"{prefix}-{task['id']}")
         state = status(task) if callable(status) else status
         name = title(task) if callable(title) else (title or f"{prefix}{task['id']}")
-        return {"returncode": 0, "stdout": success_output(state, name, md, html, summary), "stderr": ""}
+        return {"returncode": 0, "stdout": success_output(state, name, result, attachment, summary), "stderr": ""}
     return runner
 
 
@@ -234,62 +247,3 @@ def prepare_fake_hermes(tmp: Path, name="fake_hermes.py") -> Path:
     shutil.copyfile(ROOT / "tests" / "fixtures" / "fake_hermes.py", target)
     target.chmod(target.stat().st_mode | 0o100)
     return target
-
-
-def make_archive(tmp: Path, name: str, *, source: str, title: str, summary=None,
-                 status=None, html=True):
-    root = tmp / "vault" / "knowledge" / "Archive" / "2026-12-28"
-    root.mkdir(parents=True, exist_ok=True)
-    md = root / f"{name}.md"
-    lines = ["---", "date: 2026-12-28", "type: article",
-             f"title: {json.dumps(title, ensure_ascii=False)}",
-             f"source: {json.dumps(source, ensure_ascii=False)}"]
-    if summary is not None:
-        lines.append(f"summary: {json.dumps(summary, ensure_ascii=False)}")
-    if status is not None:
-        lines.append(f"status: {json.dumps(status, ensure_ascii=False)}")
-    lines += ["---", "", f"# {title}", "", "正文内容。", ""]
-    md.write_text("\n".join(lines), encoding="utf-8")
-    html_path = root / "assets" / name / "html-versions" / "v1" / f"{name}.html"
-    if html:
-        html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(f"<html><body>{title}</body></html>", encoding="utf-8")
-    return md, html_path
-
-
-def install_fast_reuse_scripts(tmp: Path, cfg: dict):
-    scripts = tmp / "profile" / "skills" / "note-taking" / "article-archival" / "scripts"
-    scripts.mkdir(parents=True, exist_ok=True)
-    (scripts / "find_archive_source.py").write_text(
-        "#!/usr/bin/env python3\n"
-        "import json,sys,time\nfrom pathlib import Path\n"
-        "cfg=json.loads((Path(__file__).with_name('fast_reuse_cfg.json')).read_text())\n"
-        "if cfg.get('find_sleep'): time.sleep(cfg['find_sleep'])\n"
-        "source=sys.argv[1] if len(sys.argv)>1 else ''\n"
-        "r=cfg.get('find',{}).get(source, cfg.get('find_default',{'status':'not_found','matches':[],'unreadable':0}))\n"
-        "print(json.dumps(r, ensure_ascii=False))\n", encoding="utf-8")
-    (scripts / "render_archive_html.py").write_text(
-        "#!/usr/bin/env python3\n"
-        "import hashlib,json,sys,time\nfrom pathlib import Path\n"
-        "cfg=json.loads((Path(__file__).with_name('fast_reuse_cfg.json')).read_text())\n"
-        "if cfg.get('render_sleep'): time.sleep(cfg['render_sleep'])\n"
-        "mode=cfg.get('render_mode','ok')\n"
-        "if mode=='fail': print(json.dumps({'status':'failed','error':'mock'})); raise SystemExit(1)\n"
-        "md=Path(sys.argv[1]); raw=md.read_bytes()\n"
-        "root=md.parent/'assets'/md.stem/'html-versions'\n"
-        "htmls=sorted(root.rglob('*.html')) if root.exists() else []\n"
-        "if not htmls: print(json.dumps({'status':'failed','error':'missing html'})); raise SystemExit(1)\n"
-        "html=htmls[-1]; hb=html.read_bytes()\n"
-        "res={'status':'rendered','html':str(html),'html_sha256':hashlib.sha256(hb).hexdigest(),"
-        "'bytes':len(hb),'md_sha256':hashlib.sha256(raw).hexdigest(),'media_probe':'live_ok'}\n"
-        "if mode=='rejected': res['media_probe']='rejected'\n"
-        "if mode=='bad_hash': res['html_sha256']='0'*64\n"
-        "if mode=='bad_md_hash': res['md_sha256']='0'*64\n"
-        "if mode=='missing_html': res['html']=str(html)+'.missing'\n"
-        "print(json.dumps(res, ensure_ascii=False))\n", encoding="utf-8")
-    write_fast_reuse_cfg(tmp, cfg)
-
-
-def write_fast_reuse_cfg(tmp: Path, cfg: dict):
-    scripts = tmp / "profile" / "skills" / "note-taking" / "article-archival" / "scripts"
-    (scripts / "fast_reuse_cfg.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")

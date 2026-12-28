@@ -1,4 +1,4 @@
-"""Profile-scoped override for the installed official Feishu adapter."""
+"""Feishu progress and result cards with pluggable multi-task executors."""
 
 import asyncio
 import dataclasses
@@ -12,6 +12,7 @@ HOOKS = ("on_interim_message", "on_tool_start", "post_tool_call")
 
 def register(ctx):
     from gateway.platform_registry import platform_registry
+    from .src.extensions import executor_registry
     from .src.multitask import DEFAULT_SETTINGS, Orchestrator
 
     handlers = {}
@@ -34,17 +35,19 @@ def register(ctx):
         value = ctx.get_config(key, default)
         settings[key] = default if value is None else value
     manager = getattr(ctx, "_manager", None)
-    multitask = getattr(manager, "_scribe_feishu_cards_multitask", None) if manager is not None else None
+    multitask = getattr(manager, "_feishu_progress_cards_multitask", None) if manager is not None else None
     if multitask is None:
         multitask = {}
         if manager is not None:
-            manager._scribe_feishu_cards_multitask = multitask
+            manager._feishu_progress_cards_multitask = multitask
+    registry = executor_registry(ctx)
     orchestrator = Orchestrator(
         ctx.state.data_dir,
         settings=settings,
         display_name=display_name,
         profile_home=getattr(ctx.state, "profile_home", None),
         adapter_provider=lambda: multitask.get("adapter"),
+        registry=registry,
     )
     multitask["orchestrator"] = orchestrator
 
@@ -69,15 +72,15 @@ def register(ctx):
 
     entry = platform_registry.get("feishu")
     if entry is None or entry.plugin_name != "feishu":
-        logger.warning("Scribe cards skipped: official Feishu adapter was not registered first")
+        logger.warning("Progress cards skipped: official Feishu adapter was not registered first")
         return
     from .src.adapter import build_adapter
 
-    active = getattr(manager, "_scribe_feishu_cards_active", None)
+    active = getattr(manager, "_feishu_progress_cards_active", None)
     if active is None:
         active = {}
         if manager is not None:
-            manager._scribe_feishu_cards_active = active
+            manager._feishu_progress_cards_active = active
     adapter_type, hooks = build_adapter(
         entry.adapter_factory, ctx.redact_text,
         display_name=display_name, active=active, multitask=multitask,
@@ -87,4 +90,4 @@ def register(ctx):
     if ctx.register_platform(adapter_factory=adapter_type, **kwargs) is None:
         return
     handlers.update(hooks)
-    logger.info("Scribe Feishu cards registered (%s)", ctx.manifest.version)
+    logger.info("Feishu progress cards registered (%s)", ctx.manifest.version)

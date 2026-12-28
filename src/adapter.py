@@ -18,7 +18,7 @@ from .details import TERMINAL_HISTORY_COLUMNS, browser_result_url, terminal_prev
 logger = logging.getLogger(__name__)
 UPDATE_INTERVAL = 0.8
 READY_TIMEOUT = 15.0
-ACK_UNCERTAIN = "scribe_card_ack_uncertain"
+ACK_UNCERTAIN = "feishu_progress_card_ack_uncertain"
 
 _cardkit_module = None
 _cardkit_lock = threading.Lock()
@@ -65,7 +65,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
     # Registration owns this map so hooks re-registered by a forced plugin reload keep
     # updating the card held by the adapter that is still live in the gateway.
     active = {} if active is None else active
-    final_turn = ContextVar("scribe_feishu_result", default=None)
+    final_turn = ContextVar("feishu_progress_result", default=None)
 
     def _orchestrator():
         return multitask.get("orchestrator") if isinstance(multitask, dict) else None
@@ -108,7 +108,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             detail = "" if failed else line_text(redact(browser_result_url(tool_name, result), force=True))
             _enqueue(state, turn_id, Progress.finish_tool, tool_call_id, failed, detail)
 
-    class ScribeCardsAdapter(official_adapter):
+    class ProgressCardsAdapter(official_adapter):
         async def connect(self, *args, **kwargs):
             connected = await super().connect(*args, **kwargs)
             if connected:
@@ -121,7 +121,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                         try:
                             await orchestrator.bind_adapter(self)
                         except Exception:
-                            logger.warning("Scribe multitask orchestrator bind failed", exc_info=True)
+                            logger.warning("Progress cards orchestrator bind failed", exc_info=True)
             return connected
 
         async def disconnect(self):
@@ -177,7 +177,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                 payload=_json({"type": "card", "data": {"card_id": card_id}}),
                 reply_to=None, metadata=metadata, uuid_value=uuid_value,
             )
-            return self._finalize_send_result(response, "Scribe aggregate card send failed")
+            return self._finalize_send_result(response, "Progress aggregate card send failed")
 
         async def mt_send_text(self, chat_id, content, *, metadata=None):
             return await super().send(chat_id, content, metadata=metadata)
@@ -248,7 +248,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             try:
                 await asyncio.wait_for(state.ready.wait(), timeout=READY_TIMEOUT)
             except asyncio.TimeoutError:
-                logger.warning("Scribe progress card was not ready in time; using official delivery")
+                logger.warning("Progress card was not ready in time; using official delivery")
                 return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
             card = result_card(content, display_name=display_name)
             if (not state.card_id or state.result_card_rejected or not content.strip()
@@ -259,13 +259,13 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             except Exception:
                 # A transport error can mean that Feishu accepted the send. Keep the ledger in charge
                 # of recovery instead of sending a speculative second copy in the same call.
-                logger.warning("Scribe result card acknowledgement was not confirmed")
-                return SendResult(success=False, error="Scribe card delivery acknowledgement was not confirmed",
+                logger.warning("Result card acknowledgement was not confirmed")
+                return SendResult(success=False, error="Card delivery acknowledgement was not confirmed",
                                   raw_response={ACK_UNCERTAIN: True})
             if result.success:
                 return result
             state.result_card_rejected = True  # Any Hermes retry should stay on the official send path.
-            logger.warning("Scribe result card rejected; using official Feishu delivery")
+            logger.warning("Result card rejected; using official Feishu delivery")
             return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
 
         def _send_retry_is_final(self, result):
@@ -282,19 +282,19 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                 chat_id=chat_id, msg_type="interactive", payload=_json(content),
                 reply_to=reply_to, metadata=route,
             )
-            return self._finalize_send_result(response, "Scribe card send failed")
+            return self._finalize_send_result(response, "Progress card send failed")
 
         async def _open_progress(self, state):
             snapshot = state.progress.presentation()
             response, card_id = await self._create_card_entity(process_card(snapshot, display_name=display_name))
             if not card_id:
-                logger.warning("Scribe progress card creation rejected (code=%s)", getattr(response, "code", None))
+                logger.warning("Progress card creation rejected (code=%s)", getattr(response, "code", None))
                 return False
             route = {"thread_id": state.thread_id} if state.thread_id else None
             result = await self._send_card_message(
                 state.chat_id, {"type": "card", "data": {"card_id": card_id}}, route, reply_to=state.message_id)
             if not result.success:
-                logger.warning("Scribe progress card delivery rejected")
+                logger.warning("Progress card delivery rejected")
                 return False
             state.card_id = card_id
             state.displayed = snapshot
@@ -319,13 +319,13 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             if self._response_succeeded(response):
                 state.displayed = snapshot
             else:
-                logger.warning("Scribe progress update rejected (code=%s)", getattr(response, "code", None))
+                logger.warning("Progress update rejected (code=%s)", getattr(response, "code", None))
 
         async def _refresh_progress(self, state):
             try:
                 opened = self._client is not None and await self._open_progress(state)
             except Exception:
-                logger.warning("Scribe progress card could not be opened")
+                logger.warning("Progress card could not be opened")
                 return
             finally:
                 state.ready.set()
@@ -339,7 +339,7 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
                 try:
                     await self._update_progress(state)
                 except Exception:
-                    logger.warning("Scribe progress update did not complete")
+                    logger.warning("Progress update did not complete")
                 if state.closed and not state.changed.is_set():
                     return
 
@@ -351,13 +351,13 @@ def build_adapter(official_adapter, redact, *, display_name=DEFAULT_DISPLAY_NAME
             try:
                 await asyncio.wait_for(state.task, timeout=READY_TIMEOUT)
             except asyncio.TimeoutError:
-                logger.warning("Scribe progress card task did not finish in time")
+                logger.warning("Progress card task did not finish in time")
                 state.task.cancel()
             except asyncio.CancelledError:
                 if not state.task.cancelled():
                     raise
 
-    return ScribeCardsAdapter, {
+    return ProgressCardsAdapter, {
         "on_interim_message": commentary,
         "on_tool_start": tool_start,
         "post_tool_call": tool_end,
