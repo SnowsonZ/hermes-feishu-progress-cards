@@ -113,9 +113,8 @@ async def test_concurrent_batch_and_cards():
             assert lifecycle_text not in fp_text, lifecycle_text
         result_payload = transport.latest_payload(result_card)
         text = json.dumps(result_payload, ensure_ascii=False)
-        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME},
-                                           "template": "green"}
-        assert "text_tag_list" not in result_payload["header"]
+        assert result_payload["header"] == cards.native_header("done", DISPLAY_NAME)
+        assert result_payload["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 已完成"
         assert "共 5 项" not in text and "HTML 附件：" not in text and "已完成 5 项" not in text
         for i in range(1, 6):
             assert f"标题{i}" in text
@@ -719,9 +718,8 @@ async def test_partial_failure_retry_and_attachments():
         batch = await fetch_batch(orch, batch_id)
         result_payload = transport.latest_payload(batch["result_card_id"])
         text = json.dumps(result_payload, ensure_ascii=False)
-        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME},
-                                           "template": "green"}
-        assert "text_tag_list" not in result_payload["header"]
+        assert result_payload["header"] == cards.native_header("failed", DISPLAY_NAME)
+        assert result_payload["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 未完成"
         assert "共 4 项" not in text and "HTML 附件：" not in text
         assert "完成 2" not in text and "复用结果 1" not in text and "失败 1" not in text, text
         assert "✅ 已完成" in text and "♻️ 复用" in text and "❌ 失败" in text
@@ -1226,9 +1224,8 @@ async def test_result_card_layout_and_empty_attachments():
     card = cards.batch_result_card(snapshot)
     body = card["body"]["elements"]
     text = json.dumps(card, ensure_ascii=False)
-    assert card["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME},
-                              "template": "green"}
-    assert "text_tag_list" not in card["header"]
+    assert card["header"] == cards.native_header("done", DISPLAY_NAME)
+    assert card["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 已完成"
     assert "共 29 项" not in text and "HTML 附件：" not in text and "已完成 29 项" not in text
     assert len(body) == 29, len(body)
     for i in range(1, 30):
@@ -1246,9 +1243,8 @@ async def test_result_card_layout_and_empty_attachments():
     ]}
     mixed_card = cards.batch_result_card(mixed)
     mixed_text = json.dumps(mixed_card, ensure_ascii=False)
-    assert mixed_card["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME},
-                                    "template": "green"}
-    assert "text_tag_list" not in mixed_card["header"]
+    assert mixed_card["header"] == cards.native_header("failed", DISPLAY_NAME)
+    assert mixed_card["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 未完成"
     assert "**1. ❌ 失败**" in mixed_text and "错误：worker exit 2" in mixed_text
     assert "**2. ✅ 已完成**" in mixed_text and "附件：发送失败 — upload denied" in mixed_text
     assert "共 2 项" not in mixed_text and "HTML 附件：" not in mixed_text
@@ -1273,14 +1269,21 @@ async def test_result_card_layout_and_empty_attachments():
         for unexpected in absent:
             assert unexpected not in single_text, unexpected
         assert "共 1 项" not in single_text and "HTML 附件：" not in single_text
-    # Empty snapshot still yields a valid non-empty card; single-turn result header is clean too.
+        if status == "failed":
+            assert single["header"] == cards.native_header("failed", DISPLAY_NAME)
+            assert single["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 未完成"
+        else:
+            assert single["header"] == cards.native_header("done", DISPLAY_NAME)
+            assert single["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 已完成"
+    # Empty snapshot still yields a valid non-empty card; single-turn result header matches done progress.
     empty = cards.batch_result_card({"tasks": []})
     assert "暂无任务结果" in json.dumps(empty, ensure_ascii=False)
+    assert empty["header"] == cards.native_header("done", DISPLAY_NAME)
+    assert empty["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 已完成"
     single_card = cards.result_card("结果摘要\n正文", display_name=DISPLAY_NAME)
-    assert single_card["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME},
-                                    "template": "green"}
-    assert "text_tag_list" not in single_card["header"]
-    # Result headers match the done progress-card header template (without status text tags).
+    assert single_card["header"] == cards.native_header("done", DISPLAY_NAME)
+    assert single_card["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 已完成"
+    # Result headers exactly match the done progress-card header, including status text tag and summary.
     progress = cards.Progress()
     progress.finish("done")
     done_progress = cards.process_card(progress.presentation())
@@ -1289,18 +1292,23 @@ async def test_result_card_layout_and_empty_attachments():
     done_batch_progress = cards.batch_progress_card(
         {"batch_id": 1, "elapsed": 1, "total": 1, "steps": [], "total_steps": 0,
          "tasks": [{"index": 1, "status": "done", "title": "t"}]})
-    assert done_batch_progress["header"]["template"] == "green"
-    for header_card in (single_card, card, mixed_card, empty, done_progress):
-        assert header_card["header"]["template"] == "green"
-    assert single_card["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME}, "template": "green"}
-    assert "text_tag_list" not in empty["header"]
+    assert done_batch_progress["header"] == done_progress["header"] == cards.native_header("done", DISPLAY_NAME)
+    assert done_batch_progress["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 已完成"
+    for header_card in (single_card, card, empty):
+        assert header_card["header"] == done_progress["header"]
+        assert header_card["config"]["summary"] == done_batch_progress["config"]["summary"]
+    # Failed/mixed result cards use the failed status template/tag and summary label.
+    assert mixed_card["header"] == cards.native_header("failed", DISPLAY_NAME)
+    assert mixed_card["header"]["template"] == "red"
+    assert mixed_card["header"]["text_tag_list"][0]["text"]["content"] == "未完成"
+    assert mixed_card["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 未完成"
     # Small sequential tasks stay idempotent without an attachments key.
     small = {"batch_id": 1, "elapsed": 5, "total": 2, "tasks": tasks[:2], "steps": [], "total_steps": 0}
     small_body = cards.batch_result_card(small)["body"]["elements"]
     assert len(small_body) == 2, len(small_body)
     small_text = json.dumps(cards.batch_result_card(small), ensure_ascii=False)
     assert "**1. ✅ 已完成**  title-1" in small_text and "**2. ✅ 已完成**  title-2" in small_text
-    print("PASS: result card has no global summary/status tag; per-task rows, errors and attachments stay")
+    print("PASS: result card uses progress-style header/summary; no global summary/status row; per-task rows, errors and attachments stay")
 
 
 async def test_single_task_hides_count_and_current_line_placeholder():

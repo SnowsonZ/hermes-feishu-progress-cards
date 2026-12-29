@@ -278,16 +278,8 @@ def progress_actions(current, previous):
     return actions
 
 
-def _result_header(display_name):
-    # Same header template as a done progress card, but without status tag or status-dependent color.
-    return {"title": plain(display_name), "template": STATUS["done"][1]}
-
-
 def result_card(content, *, display_name=DEFAULT_DISPLAY_NAME):
-    summary = next((line_text(line.lstrip("# "), 70) for line in content.splitlines()
-                    if line.strip()), "")
-    return _card(_result_header(display_name), f"{display_name} · {summary or '结果'}",
-                 [markdown("result", content)])
+    return _status_card("done", display_name, [markdown("result", content)])
 
 
 # ── Multi-task batch cards ───────────────────────────────────────────────
@@ -295,9 +287,9 @@ BATCH_TASK_LABELS = DEFAULT_TASK_LABELS
 BATCH_PROGRESS_FALLBACK = "暂无较早步骤"
 
 
-def _batch_card(display_name, elements):
-    return _card(_result_header(display_name), display_name, elements,
-                 padding="12px 16px 12px 16px")
+def _batch_card(display_name, status, elements):
+    return _status_card(status, display_name, elements,
+                        padding="12px 16px 12px 16px")
 
 
 def _duration_text(seconds):
@@ -449,11 +441,12 @@ def _result_row(task, summary_limit, path_limit, *, show_index=True, labels=DEFA
 
 
 def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME, labels=DEFAULT_LABELS):
-    """Clean result card: no global totals, attachment summary or status tag in the header.
+    """Clean result card: no global totals or attachment summary.
 
-    The header uses the same fixed green template as a done progress card, without status text tags.
+    The header uses the same status template/tag as the progress card, derived from the batch status.
     """
     _, counts = _batch_counts(snapshot)
+    status = _batch_status(counts)
     tasks = snapshot.get("tasks", [])
     show_index = len(tasks) > 1
     footer_elements = []
@@ -465,7 +458,7 @@ def batch_result_card(snapshot, *, display_name=DEFAULT_DISPLAY_NAME, labels=DEF
         elements = detail_rows + footer_elements
         if not elements:
             elements = [markdown(None, "暂无任务结果")]
-        return _batch_card(display_name, elements)
+        return _batch_card(display_name, status, elements)
 
     detail_rows = [_result_row(task, summary_limit, path_limit, show_index=show_index, labels=labels) for task in tasks]
     # Fit within Feishu's card limit without losing per-task titles/status/paths.

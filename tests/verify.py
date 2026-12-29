@@ -161,15 +161,16 @@ async def exercise(extension_ids=()):
     assert sends[0][2] == {"type": "card", "data": {"card_id": "entity-1"}}
     assert sends[1][2]["body"]["elements"][0]["content"] == "已经处理。"
     result_header = sends[1][2]["header"]
-    assert result_header == {"title": {"tag": "plain_text", "content": FIXTURE_TITLE}, "template": "green"}
-    assert "text_tag_list" not in result_header
+    assert result_header == {"title": {"tag": "plain_text", "content": FIXTURE_TITLE}, "template": "green",
+                             "text_tag_list": [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "已完成"},
+                                               "color": "green"}]}
     card = transport[0][1]
     details, = card["body"]["elements"]
     header = card["header"]
     assert header == {"title": {"tag": "plain_text", "content": FIXTURE_TITLE}, "template": "wathet",
                       "text_tag_list": [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "执行中"}, "color": "wathet"}]}
     assert card["config"]["summary"]["content"] == f"{FIXTURE_TITLE} · 执行中"
-    assert sends[1][2]["config"]["summary"]["content"] == f"{FIXTURE_TITLE} · 已经处理。"
+    assert sends[1][2]["config"]["summary"]["content"] == f"{FIXTURE_TITLE} · 已完成"
     detail_elements = details["columns"][0]["elements"]
     assert [item["element_id"] for item in detail_elements] == ["elapsed", "latest", "history_panel"]
     elapsed = detail_elements[0]

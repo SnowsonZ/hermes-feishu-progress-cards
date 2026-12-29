@@ -76,7 +76,7 @@
 ## 4. 卡片与投递契约
 
 - 进度卡与单轮卡同形状：header 状态标签 + `summary` 行（`elapsed`，仅多任务显示 `progress_count`）+ 可见 `latest` + 折叠 `history_panel`；历史最多 40 步/27 KB，超出显示省略提示。
-- 结果卡 header 使用与完成态过程卡相同的固定 `green` 模板，仅 `display_name` 标题（无状态标签/状态色，不带 `text_tag_list`）；逐任务行使用 `CardLabels`，单任务不显示序号；无全局汇总/附件统计；结果卡是唯一聚合回执。
+- 结果卡 header 与过程卡同款：状态标签/模板按完成态取 `green`+「已完成」，批内有失败任务时按 `_batch_status` 取失败态 `red`+「未完成」，摘要为「`display_name` · 状态标签」；逐任务行使用 `CardLabels`，单任务不显示序号；无全局汇总行/附件统计；结果卡是唯一聚合回执。
 - 附件为独立飞书文件消息，只发 done/reused 且非 duplicate 的真实文件；失败重试后把状态回写到对应任务行。
 - 所有卡片/消息使用稳定 uuid/sequence 保证重试/重启幂等；CardKit 更新序列严格递增。
 

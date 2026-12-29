@@ -82,9 +82,8 @@ async def test_default_executor_without_extension():
         assert "result_path" in prompt and "attachment_path" in prompt
         result_payload = transport.latest_payload(transport.result_card_id())
         result_text = json.dumps(result_payload, ensure_ascii=False)
-        assert result_payload["header"] == {"title": {"tag": "plain_text", "content": DISPLAY_NAME},
-                                            "template": "green"}
-        assert "text_tag_list" not in result_payload["header"]
+        assert result_payload["header"] == cards.native_header("done", DISPLAY_NAME)
+        assert result_payload["config"]["summary"]["content"] == f"{DISPLAY_NAME} · 已完成"
         assert "✅ 已完成" in result_text and "结果：" in result_text and "默认任务" in result_text
         assert "附件：已发送" in result_text
         # Default result parsing/normalization and error wording.
