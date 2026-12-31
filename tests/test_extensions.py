@@ -413,11 +413,123 @@ async def test_prepare_terminal_from_dict_and_parse_errors_retry():
     print("PASS: dict-shaped terminal prepare short-circuits; parser failure retries and fails cleanly")
 
 
+async def test_event_level_hooks_and_backward_compatibility():
+    class EventAwareExecutor(extensions.TaskExecutor):
+        name = "event-aware"
+        priority = 40
+
+        def __init__(self):
+            self.enqueued = []
+
+        def match_message(self, text):
+            return "legacy:" in text
+
+        def extract_targets(self, text):
+            return [{"url": "legacy:one", "source_key": "legacy:one"}] if "legacy:" in text else []
+
+        def match_event(self, event):
+            media = list(getattr(event, "media_urls", None) or [])
+            return bool(media) or "ev:" in str(getattr(event, "text", "") or "")
+
+        def extract_targets_from_event(self, event):
+            media = list(getattr(event, "media_urls", None) or [])
+            if media:
+                return [
+                    {"url": "local-item:1", "source_key": "media:1", "kind": "media",
+                     "media_paths": media, "prompt_context": "ctx", "source_label": "local"},
+                    {"url": "", "source_key": "media:empty"},
+                    {"url": "local-item:dup", "source_key": "media:1"},
+                    "malformed",
+                ]
+            text = str(getattr(event, "text", "") or "")
+            if "ev:" in text:
+                return [{"url": "ev:target", "source_key": "ev:target"}]
+            return []
+
+        def on_enqueue(self, task_info, target, event, context):
+            self.enqueued.append((task_info, target, getattr(event, "media_urls", None), context.data_dir))
+
+    class LegacyOnlyExecutor(extensions.TaskExecutor):
+        name = "legacy-only"
+        priority = 30
+
+        def __init__(self):
+            self.calls = []
+
+        def match_message(self, text):
+            self.calls.append(text)
+            return "plain-legacy:" in text
+
+        def extract_targets(self, text):
+            return [{"url": "plain-legacy:1", "source_key": "plain-legacy:1"}] if "plain-legacy:" in text else []
+
+    # Legacy-only registry: empty text blocked, non-empty text falls back to match_message/extract_targets.
+    legacy = LegacyOnlyExecutor()
+    legacy_reg = extensions.ExecutorRegistry()
+    legacy_reg.register(legacy)
+    assert legacy_reg.has_event_hooks() is False
+    empty_event = make_event("")
+    empty_event.media_urls = ["/tmp/sample.png"]
+    assert legacy_reg.match_event(empty_event) is False
+    _, empty_targets = legacy_reg.extract_event(empty_event)
+    assert empty_targets == [] and legacy.calls == []
+    with tempdir() as tmp:
+        orch_legacy, _t = await bound_orchestrator(tmp, runner=success_runner(tmp), registry=legacy_reg)
+        assert orch_legacy.is_multitask_candidate(empty_event) is False
+        assert legacy.calls == []
+        legacy_event = make_event("plain-legacy:1")
+        assert orch_legacy.is_multitask_candidate(legacy_event) is True
+        res = orch_legacy.enqueue_text("chat-1", "plain-legacy:1", "m-legacy")
+        assert res and res["urls"] == ["plain-legacy:1"]
+        await wait_closed(orch_legacy, res["batch_id"])
+        await orch_legacy.stop()
+
+    # Event-aware executor: empty text with media_urls matches, metadata preserved, url contract enforced.
+    aware = EventAwareExecutor()
+    reg = extensions.ExecutorRegistry()
+    reg.register(aware)
+    assert reg.has_event_hooks() is True
+    assert reg.match_event(empty_event) is True
+    selected, targets = reg.extract_event(empty_event)
+    assert selected is aware
+    assert targets == [{
+        "url": "local-item:1",
+        "source_key": "media:1",
+        "kind": "media",
+        "media_paths": ["/tmp/sample.png"],
+        "prompt_context": "ctx",
+        "source_label": "local",
+    }]
+
+    with tempdir() as tmp:
+        orch, _t = await bound_orchestrator(tmp, runner=success_runner(tmp), registry=reg)
+        assert orch.is_multitask_candidate(empty_event) is True
+        slash_ev = make_event("/cmd")
+        slash_ev.media_urls = ["/tmp/sample.png"]
+        bang_ev = make_event("!cmd")
+        bang_ev.media_urls = ["/tmp/sample.png"]
+        assert orch.is_multitask_candidate(slash_ev) is False
+        assert orch.is_multitask_candidate(bang_ev) is False
+        res = await orch.pre_dispatch(empty_event, FakeGateway())
+        assert res and res["action"] == "skip"
+        assert len(aware.enqueued) == 1
+        task_info, target, media, data_dir = aware.enqueued[0]
+        assert task_info["source_key"] == "media:1" and target["kind"] == "media"
+        assert media == ["/tmp/sample.png"] and data_dir == tmp / "data"
+        # enqueue_text wrapper still uses text-level extraction cleanly.
+        res_txt = orch.enqueue_text("chat-1", "legacy:one", "m-legacy-2")
+        assert res_txt and res_txt["urls"] == ["legacy:one"]
+        await wait_closed(orch, res_txt["batch_id"])
+        await orch.stop()
+    print("PASS: event-level hooks, empty-text media match, metadata passthrough, command guard and legacy fallback")
+
+
 async def main():
     await test_default_executor_without_extension()
     await test_sample_plugin_registration_short_circuit_and_labels()
     await test_example_executor_priority_isolation_and_boundaries()
     await test_prepare_terminal_from_dict_and_parse_errors_retry()
+    await test_event_level_hooks_and_backward_compatibility()
     print("ALL EXTENSION TESTS PASSED")
 
 

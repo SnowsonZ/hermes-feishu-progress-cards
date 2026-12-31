@@ -4,7 +4,11 @@ The core plugin owns Feishu cards, the durable batch/task store, scheduling, ret
 attachments and delivery. A task executor owns domain behavior:
 
 - ``match_message`` / ``extract_targets``: decide whether an inbound message is a batch
-  request and split it into tasks.
+  request and split it into tasks. Executors may optionally implement
+  ``match_event(event)`` / ``extract_targets_from_event(event)`` to inspect full
+  inbound events (including media attachments or empty-text messages), and optional
+  ``on_enqueue(task, target, event, context)`` to run post-commit enqueue work such as
+  persisting local input snapshots.
 - ``worker_marker``: marker embedded in the worker prompt and used to validate/kill a
   stale recovered worker process.
 - ``prepare``: async pre-work before a worker starts. It may short-circuit with a
@@ -230,6 +234,35 @@ def _validate_executor(executor: Any) -> None:
             raise TypeError(f"executor {executor.name!r} is missing callable {attr}()")
 
 
+def _has_event_match_hook(executor: Any) -> bool:
+    return callable(getattr(executor, "match_event", None))
+
+
+def _has_event_extract_hook(executor: Any) -> bool:
+    return callable(getattr(executor, "extract_targets_from_event", None))
+
+
+def _normalize_targets(raw_targets: Any) -> list[dict[str, Any]]:
+    targets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw_targets or []:
+        if not isinstance(item, Mapping):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        source_key = str(item.get("source_key") or url).strip()
+        if source_key in seen:
+            continue
+        seen.add(source_key)
+        entry: dict[str, Any] = {"url": url, "source_key": source_key}
+        for key, value in item.items():
+            if key not in ("url", "source_key"):
+                entry[key] = value
+        targets.append(entry)
+    return targets
+
+
 class ExecutorRegistry:
     """Per-profile ordered registry of extension executors plus a default executor."""
 
@@ -267,10 +300,28 @@ class ExecutorRegistry:
                     return executor
         return None
 
-    def select(self, text: str) -> Any:
+    def _sorted_candidates(self) -> list[tuple[int, str, Any]]:
         with self._lock:
-            candidates = sorted(self._ordered, key=lambda item: (-int(getattr(item[2], "priority", 0) or 0), -item[0]))
-        for _order, name, executor in candidates:
+            return sorted(self._ordered, key=lambda item: (-int(getattr(item[2], "priority", 0) or 0), -item[0]))
+
+    def has_event_hooks(self) -> bool:
+        with self._lock:
+            executors = [item[2] for item in self._ordered]
+        for executor in [self.default, *executors]:
+            if _has_event_match_hook(executor) or _has_event_extract_hook(executor):
+                return True
+        return False
+
+    @staticmethod
+    def _matches_event(executor: Any, event: Any, text: str) -> bool:
+        if _has_event_match_hook(executor):
+            return bool(executor.match_event(event))
+        if not text.lstrip():
+            return False
+        return bool(executor.match_message(text))
+
+    def select(self, text: str) -> Any:
+        for _order, name, executor in self._sorted_candidates():
             try:
                 if executor.match_message(text):
                     return executor
@@ -278,7 +329,32 @@ class ExecutorRegistry:
                 logger.warning("task executor %s match failed; skipping", name, exc_info=True)
         return self.default
 
-    def extract(self, text: str) -> tuple[Any, list[dict[str, str]]]:
+    def select_event(self, event: Any) -> Any:
+        text = str(getattr(event, "text", "") or "")
+        for _order, name, executor in self._sorted_candidates():
+            try:
+                if self._matches_event(executor, event, text):
+                    return executor
+            except Exception:
+                logger.warning("task executor %s event match failed; skipping", name, exc_info=True)
+        return self.default
+
+    def match_event(self, event: Any) -> bool:
+        text = str(getattr(event, "text", "") or "")
+        for _order, name, executor in self._sorted_candidates():
+            try:
+                if self._matches_event(executor, event, text):
+                    return True
+            except Exception:
+                logger.warning("task executor %s event match failed; skipping", name, exc_info=True)
+        try:
+            return self._matches_event(self.default, event, text)
+        except Exception:
+            logger.warning("task executor %s event match failed; skipping",
+                           getattr(self.default, "name", "default"), exc_info=True)
+            return False
+
+    def extract(self, text: str) -> tuple[Any, list[dict[str, Any]]]:
         executor = self.select(text)
         try:
             raw_targets = executor.extract_targets(text) or []
@@ -286,20 +362,23 @@ class ExecutorRegistry:
             logger.warning("task executor %s target extraction failed",
                            getattr(executor, "name", "?"), exc_info=True)
             return executor, []
-        targets: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for item in raw_targets:
-            if not isinstance(item, Mapping):
-                continue
-            url = str(item.get("url") or "").strip()
-            if not url:
-                continue
-            source_key = str(item.get("source_key") or url).strip()
-            if source_key in seen:
-                continue
-            seen.add(source_key)
-            targets.append({"url": url, "source_key": source_key})
-        return executor, targets
+        return executor, _normalize_targets(raw_targets)
+
+    def extract_event(self, event: Any) -> tuple[Any, list[dict[str, Any]]]:
+        text = str(getattr(event, "text", "") or "")
+        executor = self.select_event(event)
+        try:
+            if _has_event_extract_hook(executor):
+                raw_targets = executor.extract_targets_from_event(event) or []
+            elif not text.lstrip():
+                raw_targets = []
+            else:
+                raw_targets = executor.extract_targets(text) or []
+        except Exception:
+            logger.warning("task executor %s event target extraction failed",
+                           getattr(executor, "name", "?"), exc_info=True)
+            return executor, []
+        return executor, _normalize_targets(raw_targets)
 
     def prune_all(self, cutoff: float, context: RuntimeContext) -> None:
         seen: set[int] = set()

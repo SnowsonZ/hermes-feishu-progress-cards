@@ -351,8 +351,18 @@ class Orchestrator:
     def _executor_for_task(self, task: Mapping[str, Any]) -> Any:
         return self._executor_for_name(task.get("executor") if isinstance(task, Mapping) else getattr(task, "executor", None))
 
-    def _extract_targets(self, text: str) -> tuple[Any, list[dict[str, str]]]:
+    def _extract_targets(self, text: str) -> tuple[Any, list[dict[str, Any]]]:
         return self._registry.extract(text)
+
+    def _has_event_hooks(self) -> bool:
+        checker = getattr(self._registry, "has_event_hooks", None)
+        return bool(callable(checker) and checker())
+
+    def _extract_event(self, event: Any) -> tuple[Any, list[dict[str, Any]]]:
+        extractor = getattr(self._registry, "extract_event", None)
+        if callable(extractor):
+            return extractor(event)
+        return self._registry.extract(str(getattr(event, "text", "") or ""))
 
     def _kill_stale_worker(self, task_id: int, pid: Optional[int], executor_name: str = "") -> None:
         if not pid:
@@ -653,12 +663,14 @@ class Orchestrator:
         chat_type = str(getattr(source, "chat_type", "") or "").lower()
         if self.settings["intercept_scope"] == "dm" and chat_type != "dm":
             return False
-        text = getattr(event, "text", "") or ""
+        text = str(getattr(event, "text", "") or "")
         stripped = text.lstrip()
-        if not stripped or stripped.startswith(("/", "!")):
+        if stripped.startswith(("/", "!")):
+            return False
+        if not stripped and not self._has_event_hooks():
             return False
         try:
-            _executor, targets = self._extract_targets(text)
+            _executor, targets = self._extract_event(event)
         except Exception:
             logger.warning("task executor target matching failed", exc_info=True)
             return False
@@ -669,7 +681,6 @@ class Orchestrator:
             if not self.is_multitask_candidate(event):
                 return None
             source = getattr(event, "source", None)
-            text = getattr(event, "text", "") or ""
             authorize = getattr(gateway, "_is_user_authorized_for_source", None)
             if not callable(authorize) or not authorize(source):
                 return None
@@ -688,8 +699,8 @@ class Orchestrator:
             if not chat_id or not message_id:
                 return None
             session_key = str(getattr(event, "session_key", "") or "")
-            result = self.enqueue_text(
-                chat_id, text, message_id,
+            result = self.enqueue_event(
+                chat_id, event, message_id,
                 thread_id=getattr(source, "thread_id", None),
                 session_key=session_key or None,
             )
@@ -700,23 +711,24 @@ class Orchestrator:
             logger.warning("progress cards dispatch failed; falling back to gateway", exc_info=True)
             return None
 
-    def enqueue_text(
+    def _enqueue_targets(
         self,
         chat_id: str,
         text: str,
         message_id: str,
+        executor: Any,
+        targets: list[dict[str, Any]],
         *,
         thread_id: Optional[str] = None,
         session_key: Optional[str] = None,
-    ) -> Optional[dict[str, Any]]:
-        executor, targets = self._extract_targets(text)
-        if not targets:
-            return None
+        event: Any = None,
+    ) -> dict[str, Any]:
         executor_name = str(getattr(executor, "name", "default") or "default")
         self._ensure_db()
         now = _now()
         unique_urls = [target["url"] for target in targets]
         created: list[int] = []
+        created_items: list[tuple[dict[str, Any], Mapping[str, Any]]] = []
         duplicate_ids: list[int] = []
         affected_batches: set[int] = set()
         batch_id: Optional[int] = None
@@ -759,8 +771,28 @@ class Orchestrator:
                 )
                 new_id = int(cur.lastrowid)
                 created.append(new_id)
+                created_items.append(({
+                    "id": new_id,
+                    "batch_id": batch_id,
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "source_key": source_key,
+                    "executor": executor_name,
+                    "url": url,
+                    "text": text,
+                    "dedupe_of": dedupe_of,
+                }, target))
                 affected_batches.add(batch_id)
             conn.commit()
+        if created_items:
+            on_enqueue = getattr(executor, "on_enqueue", None)
+            if callable(on_enqueue):
+                for task_info, target in created_items:
+                    try:
+                        on_enqueue(task_info, target, event, self._runtime_context)
+                    except Exception:
+                        logger.warning("task executor %s on_enqueue failed for task %s",
+                                       executor_name, task_info["id"], exc_info=True)
         if batch_id is None and duplicate_ids:
             with self._connect() as conn:
                 row = conn.execute("SELECT batch_id FROM tasks WHERE id=?", (duplicate_ids[0],)).fetchone()
@@ -771,6 +803,41 @@ class Orchestrator:
                 self._schedule_card("progress", bid)
             self._pump()
         return {"batch_id": batch_id or 0, "task_ids": created, "existing_ids": duplicate_ids, "urls": unique_urls}
+
+    def enqueue_event(
+        self,
+        chat_id: str,
+        event: Any,
+        message_id: str,
+        *,
+        thread_id: Optional[str] = None,
+        session_key: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        text = str(getattr(event, "text", "") or "")
+        executor, targets = self._extract_event(event)
+        if not targets:
+            return None
+        return self._enqueue_targets(
+            chat_id, text, message_id, executor, targets,
+            thread_id=thread_id, session_key=session_key, event=event,
+        )
+
+    def enqueue_text(
+        self,
+        chat_id: str,
+        text: str,
+        message_id: str,
+        *,
+        thread_id: Optional[str] = None,
+        session_key: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        executor, targets = self._extract_targets(text)
+        if not targets:
+            return None
+        return self._enqueue_targets(
+            chat_id, text, message_id, executor, targets,
+            thread_id=thread_id, session_key=session_key,
+        )
 
     # ── task scheduling ──────────────────────────────────────────────────
     def _cancel_finalize(self, batch_id: int) -> None:
